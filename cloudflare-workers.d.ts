@@ -1,0 +1,14 @@
+interface D1Result<T=unknown>{results:T[];success:boolean;meta?:Record<string,unknown>}
+interface D1PreparedStatement{
+  bind(...values:unknown[]):D1PreparedStatement;
+  run<T=unknown>():Promise<D1Result<T>>;
+  all<T=unknown>():Promise<D1Result<T>>;
+  first<T=unknown>():Promise<T|null>;
+}
+interface D1Database{
+  prepare(sql:string):D1PreparedStatement;
+  batch<T=unknown>(statements:D1PreparedStatement[]):Promise<D1Result<T>[]>;
+}
+interface R2Bucket{put(key:string,value:ArrayBuffer|ReadableStream,options?:Record<string,unknown>):Promise<unknown>}
+interface Fetcher{fetch(request:Request):Promise<Response>}
+declare module "cloudflare:workers"{export const env:{DB:D1Database;UPLOADS:R2Bucket;ASSETS?:Fetcher}}
