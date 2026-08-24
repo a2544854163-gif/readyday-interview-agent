@@ -18,7 +18,7 @@ test("includes real input, editable tasks, reminders and versioned backend actio
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
   for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource"])assert.match(api,new RegExp(action));
-  for(const view of ["导入面试通知","核对面试信息","查看变更影响","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
+  for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
   assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
   assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
@@ -31,15 +31,18 @@ test("every product Button has an explicit action",async()=>{
   for(const match of buttons)assert.match(match[1],/onClick=/,`Button is missing onClick: ${match[0]}`);
 });
 
-test("blocks incomplete records and preserves local interview time",async()=>{
+test("blocks incomplete records and preserves interview-local time zones",async()=>{
   const [client,api]=await Promise.all([
     readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
     readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
   ]);
-  assert.match(client,/\+ 8 \* 3600000/);
-  assert.match(client,/\$\{value\}:00\+08:00/);
+  assert.match(client,/timeZoneOffset/);
+  assert.match(client,/fromInputTime\(event\.target\.value, timezone\)/);
+  assert.match(client,/面试时区/);
   assert.match(client,/disabled=\{busy \|\| reviewMissing\.length > 0\}/);
   assert.match(api,/const missing = requiredFields\(item\)/);
+  assert.match(api,/validTimeZone/);
+  assert.match(api,/safeMeetingURL/);
   assert.match(api,/parsed\.starts_at = normalizeOptionalIso/);
   assert.doesNotMatch(api,/Date\.now\(\) \+ 24 \* 60 \* 60 \* 1000/);
 });
@@ -53,9 +56,47 @@ test("restores review metadata and keeps immutable plan versions",async()=>{
   assert.match(api,/reviewSnapshots/);
   assert.match(api,/tasks\.plan_version=interviews\.current_version/);
   assert.match(api,/action === "restoreVersion"/);
-  assert.match(api,/generatePlan\(nextInterview, user\.id\)/);
+  assert.match(api,/generatePlan\(nextInterview as Row, userId\)/);
   assert.doesNotMatch(api,/UPDATE tasks SET due_at=/);
   assert.match(client,/恢复为新草稿/);
   assert.match(client,/打开原文件对照/);
   assert.match(source,/cache-control.*private, no-store/s);
+});
+
+test("closes terminal states and requires a confirmed change preview",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(api,/action === "previewChange"/);
+  assert.match(api,/请先预览并确认新的准备任务/);
+  assert.match(api,/已完成或归档的面试不能修改准备进度/);
+  assert.match(api,/已完成或归档的面试只能查看历史，不能恢复/);
+  assert.match(client,/确认以上任务与提醒并应用/);
+  assert.match(client,/active\.status === "planned"/);
+  assert.match(client,/历史记录保持只读/);
+});
+
+test("keeps cross-interview work isolated and shows global priority",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/const actionAt =/);
+  assert.match(client,/item\.status === "pending".*status === "planned"/);
+  assert.match(client,/setNotes\(String\(data\?\.reflections\.find/);
+  assert.match(client,/setCheckDone\(false\)/);
+  assert.match(client,/setChannels\(savedChannels\.length/);
+  assert.match(client,/setMemoryChoices\(\{ reminder_offset: true, route_buffer: true \}\)/);
+});
+
+test("validates AI structures, version task history and upload cleanup",async()=>{
+  const [client,api,server]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(server,/validateJSONSchema/);
+  assert.match(server,/上一次输出未通过结构校验/);
+  assert.match(api,/taskVersions/);
+  assert.match(client,/versionTasks/);
+  assert.match(client,/deleteSourceById\(previousId\)/);
+  assert.match(client,/setHistoryGlobal\(true\)/);
 });

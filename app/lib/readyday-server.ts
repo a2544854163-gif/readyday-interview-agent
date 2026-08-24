@@ -80,6 +80,46 @@ type ModelArgs = {
   schema: Record<string, unknown>;
 };
 
+type JSONSchema = {
+  type?: string;
+  enum?: unknown[];
+  required?: string[];
+  properties?: Record<string, JSONSchema>;
+  items?: JSONSchema;
+  minItems?: number;
+  maxItems?: number;
+  additionalProperties?: boolean;
+};
+
+function validateJSONSchema(value: unknown, schema: JSONSchema, path = "result"): string[] {
+  const errors: string[] = [];
+  if (schema.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [`${path} 必须是对象`];
+    const record = value as Record<string, unknown>;
+    for (const key of schema.required || []) if (!(key in record)) errors.push(`${path}.${key} 缺失`);
+    if (schema.additionalProperties === false && schema.properties) {
+      for (const key of Object.keys(record)) if (!(key in schema.properties)) errors.push(`${path}.${key} 不在 Schema 中`);
+    }
+    for (const [key, child] of Object.entries(schema.properties || {})) {
+      if (key in record) errors.push(...validateJSONSchema(record[key], child, `${path}.${key}`));
+    }
+  } else if (schema.type === "array") {
+    if (!Array.isArray(value)) return [`${path} 必须是数组`];
+    if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${path} 至少需要 ${schema.minItems} 项`);
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) errors.push(`${path} 最多允许 ${schema.maxItems} 项`);
+    if (schema.items) value.forEach((item, index) => errors.push(...validateJSONSchema(item, schema.items!, `${path}[${index}]`)));
+  } else if (schema.type === "string" && typeof value !== "string") errors.push(`${path} 必须是字符串`);
+  else if (schema.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) errors.push(`${path} 必须是有限数字`);
+  if (schema.enum && !schema.enum.includes(value)) errors.push(`${path} 不在允许值中`);
+  return errors;
+}
+
+function assertModelOutput(value: unknown, schema: JSONSchema) {
+  const errors = validateJSONSchema(value, schema);
+  if (errors.length) throw new Error(`AI 返回结构不完整：${errors.slice(0, 4).join("；")}`);
+  return value as Record<string, unknown>;
+}
+
 type RuntimeAIEnv = typeof env & {
   AI_PROVIDER?: string;
   DASHSCOPE_API_KEY?: string;
@@ -139,7 +179,7 @@ async function callOpenAIJSON(args: ModelArgs, apiKey: string) {
         },
       }),
     });
-  } catch (error) {
+  } catch {
     if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
       throw new Error("无法连接 OpenAI API，请检查当前网络或代理设置后重试");
     }
@@ -216,7 +256,7 @@ async function callBailianJSON(args: ModelArgs, apiKey: string) {
         enable_thinking: false,
       }),
     });
-  } catch (error) {
+  } catch {
     if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
       throw new Error("连接阿里云百炼超时，请稍后重试");
     }
@@ -236,10 +276,19 @@ export async function modelJSON(args: ModelArgs) {
   const runtime = aiEnv();
   const status = aiStatus();
   if (!status.aiConfigured) return null;
-  if (status.provider === "bailian") {
-    return callBailianJSON(args, runtime.DASHSCOPE_API_KEY || runtime.OPENAI_API_KEY!);
+  const call = status.provider === "bailian"
+    ? (next: ModelArgs) => callBailianJSON(next, runtime.DASHSCOPE_API_KEY || runtime.OPENAI_API_KEY!)
+    : (next: ModelArgs) => callOpenAIJSON(next, runtime.OPENAI_API_KEY!);
+  const first = await call(args);
+  try {
+    return assertModelOutput(first, args.schema as JSONSchema);
+  } catch {
+    const repair = await call({
+      ...args,
+      instructions: `${args.instructions}\n上一次输出未通过结构校验。请重新生成完整结果，严格保留所有必填字段、字段类型和数组数量，不得附加 Schema 之外的字段。`,
+    });
+    return assertModelOutput(repair, args.schema as JSONSchema);
   }
-  return callOpenAIJSON(args, runtime.OPENAI_API_KEY!);
 }
 
 export function isoAt(base: string, deltaMinutes: number) {
