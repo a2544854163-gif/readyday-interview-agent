@@ -174,7 +174,8 @@ async function parseInput(userId: string, sourceText: string, documentId?: strin
   if (documentId) {
     document = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(documentId, userId).first<Row>();
     if (!document) throw new Error("上传文件不存在或已失效");
-    if (document.source_text) source = [source, String(document.source_text)].filter(Boolean).join("\n\n");
+    const persistedSource = String(document.source_text || "").trim();
+    if (persistedSource && persistedSource !== source) source = [source, persistedSource].filter(Boolean).join("\n\n");
     if (document.content_type !== "text/plain") {
       if (!aiStatus().aiConfigured) throw new Error("图片和 PDF 的真实解析需要配置服务端模型密钥；当前站点尚未连接模型服务");
       const object = document.r2_key ? await env.UPLOADS.get(String(document.r2_key)) : null;
@@ -346,7 +347,10 @@ async function state(request: Request) {
     interviews,
     tasks: await all("SELECT tasks.* FROM tasks JOIN interviews ON interviews.id=tasks.interview_id WHERE interviews.user_id=? AND tasks.plan_version=interviews.current_version ORDER BY tasks.due_at,tasks.order_index", user.id),
     taskVersions: ids.length ? await all(`SELECT tasks.* FROM tasks WHERE interview_id IN (${marks}) ORDER BY interview_id,plan_version,order_index`, ...ids) : [],
-    reminders: ids.length ? await all(`SELECT id,interview_id,channel,scheduled_at,CASE WHEN status='planned' AND channel IN ('in_app','browser') AND scheduled_at<=? THEN 'due' ELSE status END status,detail FROM reminders WHERE interview_id IN (${marks}) ORDER BY scheduled_at`, new Date().toISOString(), ...ids) : [],
+    reminders: ids.length ? await all(`SELECT reminders.id,reminders.interview_id,reminders.channel,reminders.scheduled_at,
+      CASE WHEN reminders.status='planned' AND reminders.channel IN ('in_app','browser') AND reminders.scheduled_at<=? AND interviews.status='planned' THEN 'due' ELSE reminders.status END status,
+      reminders.detail FROM reminders JOIN interviews ON interviews.id=reminders.interview_id
+      WHERE reminders.interview_id IN (${marks}) ORDER BY reminders.scheduled_at`, new Date().toISOString(), ...ids) : [],
     memories: await all("SELECT * FROM memories WHERE user_id=? ORDER BY created_at DESC", user.id),
     reflections: ids.length ? await all(`SELECT * FROM reflections WHERE interview_id IN (${marks})`, ...ids) : [],
     sources: await all("SELECT id,interview_id,filename,content_type,source_text,status,created_at,CASE WHEN r2_key IS NULL THEN 0 ELSE 1 END has_file FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
@@ -371,15 +375,36 @@ export async function POST(request: Request) {
     const action = String(body.action || "");
 
     if (action === "parse") {
-      const { parsed, document, engine } = await parseInput(user.id, String(body.sourceText || ""), body.documentId ? String(body.documentId) : undefined);
-      const id = crypto.randomUUID();
+      const sourceText = String(body.sourceText || "").trim();
+      let documentId = body.documentId ? String(body.documentId) : "";
       const now = Date.now();
+      if (!documentId && sourceText) {
+        documentId = crypto.randomUUID();
+        await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)")
+          .bind(documentId, user.id, null, "粘贴的面试通知", "text/plain", null, sourceText, "processing", now).run();
+      } else if (documentId) {
+        const sourceDocument = await env.DB.prepare("SELECT id FROM source_documents WHERE id=? AND user_id=?").bind(documentId, user.id).first<Row>();
+        if (!sourceDocument) return Response.json({ error: "上传文件不存在或已失效" }, { status: 404 });
+        await env.DB.prepare("UPDATE source_documents SET source_text=CASE WHEN ?='' THEN source_text ELSE ? END,status='processing' WHERE id=? AND user_id=?")
+          .bind(sourceText, sourceText, documentId, user.id).run();
+      }
+      let parsedResult: Awaited<ReturnType<typeof parseInput>>;
+      try {
+        parsedResult = await parseInput(user.id, "", documentId || undefined);
+      } catch (reason) {
+        if (documentId) {
+          await env.DB.prepare("UPDATE source_documents SET status='parse_failed' WHERE id=? AND user_id=?").bind(documentId, user.id).run();
+          await audit(user.id, null, "parse_failed", { documentId, message: reason instanceof Error ? reason.message : "解析失败" });
+        }
+        return Response.json({ error: reason instanceof Error ? reason.message : "解析失败", documentId, filename: sourceText ? "粘贴的面试通知" : undefined }, { status: 500 });
+      }
+      const { parsed, document, engine } = parsedResult;
+      const id = crypto.randomUUID();
       await env.DB.batch([
         env.DB.prepare("INSERT INTO interviews VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(id, user.id, parsed.company, parsed.role, parsed.starts_at, parsed.ends_at, parsed.arrival_at, parsed.timezone || "Asia/Shanghai", parsed.mode, parsed.location, parsed.meeting_url, "needs_review", 1, now, now),
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, 1, JSON.stringify(parsed), "parsed_draft", now),
       ]);
       if (document) await env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=COALESCE(source_text,?),status='parsed' WHERE id=? AND user_id=?").bind(id, parsed.source_text, document.id, user.id).run();
-      else await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "粘贴的面试通知", "text/plain", null, String(body.sourceText || ""), "parsed", now).run();
       await audit(user.id, id, "parse_completed", { engine, missingFields: parsed.missing_fields, confidence: parsed.confidence });
       return Response.json({ interviewId: id, parsed, engine, state: await state(request) });
     }
@@ -453,7 +478,7 @@ export async function POST(request: Request) {
       if (owned?.status !== "draft_plan") return Response.json({ error: "只有计划草稿可以删除任务" }, { status: 400 });
       await env.DB.prepare("DELETE FROM tasks WHERE id=? AND interview_id=? AND plan_version=?").bind(String(body.taskId), id, Number(owned?.current_version || 1)).run();
     } else if (action === "toggleTask") {
-      if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能修改准备进度" }, { status: 400 });
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以修改准备进度" }, { status: 400 });
       await env.DB.prepare("UPDATE tasks SET status=CASE WHEN status='completed' THEN 'pending' ELSE 'completed' END WHERE id=? AND interview_id=? AND plan_version=? AND status!='cancelled'").bind(String(body.taskId), id, Number(owned?.current_version || 1)).run();
     } else if (action === "setDayCheck") {
       if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以更新面试日检查" }, { status: 400 });
@@ -473,7 +498,7 @@ export async function POST(request: Request) {
       await env.DB.batch(channels.map((channel: string) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? start : isoAt(start, -reminderOffset), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
       await audit(user.id, id, "plan_enabled", { channels, reminderOffset });
     } else if (action === "previewChange") {
-      if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能直接改期" }, { status: 400 });
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以改期或变更方式" }, { status: 400 });
       const preview = await buildChangePreview(owned!, body.change as Payload, user.id);
       const previewId = crypto.randomUUID();
       const storedPreview = { ...preview, previewId, expiresAt: Date.now() + 15 * 60 * 1000 };
@@ -481,7 +506,7 @@ export async function POST(request: Request) {
         .bind(previewId, user.id, id, "change_preview_created", JSON.stringify(storedPreview), Date.now()).run();
       return Response.json({ preview: storedPreview, state: await state(request) });
     } else if (action === "applyChange") {
-      if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能直接改期" }, { status: 400 });
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以应用变更" }, { status: 400 });
       const previewId = String(body.previewId || "");
       const previewRow = previewId ? await env.DB.prepare("SELECT payload FROM audit_logs WHERE id=? AND user_id=? AND interview_id=? AND action='change_preview_created'").bind(previewId, user.id, id).first<Row>() : null;
       const storedPreview = parseSnapshot(previewRow?.payload);
@@ -528,15 +553,25 @@ export async function POST(request: Request) {
       await audit(user.id, id, "change_applied", { fromVersion: version - 1, toVersion: version, deltaMinutes: Math.round(delta / 60000), modeChanged: owned?.mode !== change.mode, taskCount: nextTasks.length });
     } else if (action === "completeInterview") {
       if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以标记完成" }, { status: 400 });
-      await env.DB.prepare("UPDATE interviews SET status='completed',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET status='completed',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+      ]);
       await audit(user.id, id, "interview_completed", {});
     } else if (action === "undoComplete") {
       if (owned?.status !== "completed") return Response.json({ error: "只有刚完成的面试可以撤销" }, { status: 400 });
-      await env.DB.prepare("UPDATE interviews SET status='planned',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      const restoredAt = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET status='planned',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
+        env.DB.prepare("UPDATE reminders SET status=CASE WHEN channel='ics' THEN 'ready' WHEN scheduled_at<=? THEN 'due' ELSE 'planned' END WHERE interview_id=? AND status='cancelled'").bind(restoredAt, id),
+      ]);
       await audit(user.id, id, "completion_undone", {});
     } else if (action === "archiveInterview") {
       if (owned?.status !== "completed") return Response.json({ error: "请先标记面试完成" }, { status: 400 });
-      await env.DB.prepare("UPDATE interviews SET status='archived',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET status='archived',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+      ]);
       await audit(user.id, id, "interview_archived", {});
     } else if (action === "restoreVersion") {
       if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试只能查看历史，不能恢复" }, { status: 400 });
@@ -562,6 +597,7 @@ export async function POST(request: Request) {
       await env.DB.batch(targetTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, task.lineage_key, task.title, task.due_at, task.status, task.reason || "", index)));
       await audit(user.id, id, "version_restored", { fromVersion: targetVersion, toVersion: newVersion });
     } else if (action === "saveReflection") {
+      if (owned?.status !== "completed") return Response.json({ error: "请先完成面试，再记录复盘" }, { status: 400 });
       const notes = String(body.notes || "").trim();
       if (!notes) throw new Error("请先输入复盘内容");
       const ai = await modelJSON({
@@ -596,6 +632,16 @@ export async function POST(request: Request) {
       const source = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).first<Row>();
       if (source?.r2_key) await env.UPLOADS.delete(String(source.r2_key));
       await env.DB.prepare("DELETE FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).run();
+    } else if (action === "discardInterview") {
+      if (!owned || !["needs_review", "draft_plan"].includes(String(owned.status))) return Response.json({ error: "只有尚未启用的记录可以放弃" }, { status: 400 });
+      const sources = await all("SELECT r2_key FROM source_documents WHERE interview_id=? AND user_id=?", id, user.id);
+      for (const source of sources) if (source.r2_key) await env.UPLOADS.delete(String(source.r2_key));
+      await env.DB.batch([
+        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
+        env.DB.prepare("DELETE FROM source_documents WHERE interview_id=? AND user_id=?").bind(id, user.id),
+        env.DB.prepare("DELETE FROM audit_logs WHERE interview_id=? AND user_id=?").bind(id, user.id),
+        env.DB.prepare("DELETE FROM interviews WHERE id=? AND user_id=?").bind(id, user.id),
+      ]);
     } else if (action === "reset") {
       const ids = (await all("SELECT id FROM interviews WHERE user_id=?", user.id)).map((item) => String(item.id));
       for (const interviewId of ids) await env.DB.batch(["interview_versions", "plan_versions", "tasks", "reminders", "reflections"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(interviewId)));

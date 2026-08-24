@@ -17,7 +17,7 @@ test("includes real input, editable tasks, reminders and versioned backend actio
     readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
-  for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource"])assert.match(api,new RegExp(action));
+  for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","discardInterview"])assert.match(api,new RegExp(action));
   for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
   assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
@@ -70,7 +70,8 @@ test("closes terminal states and requires a confirmed change preview",async()=>{
   ]);
   assert.match(api,/action === "previewChange"/);
   assert.match(api,/请先预览并确认新的准备任务/);
-  assert.match(api,/已完成或归档的面试不能修改准备进度/);
+  assert.match(api,/只有准备中的面试可以修改准备进度/);
+  assert.match(api,/请先完成面试，再记录复盘/);
   assert.match(api,/已完成或归档的面试只能查看历史，不能恢复/);
   assert.match(client,/确认以上任务与提醒并应用/);
   assert.match(client,/active\.status === "planned"/);
@@ -112,7 +113,7 @@ test("persists time zones, binds change previews and keeps GET state read-only",
   assert.match(api,/storedPreview\.tasks/);
   assert.doesNotMatch(api,/Array\.isArray\(body\.tasks\)/);
   assert.doesNotMatch(api,/UPDATE reminders SET status='due'/);
-  assert.match(api,/CASE WHEN status='planned'.*THEN 'due'/s);
+  assert.match(api,/CASE WHEN reminders\.status='planned'.*THEN 'due'/s);
 });
 
 test("handles provider failures and cleans up temporary files",async()=>{
@@ -128,4 +129,43 @@ test("handles provider failures and cleans up temporary files",async()=>{
   assert.match(upload,/await env\.UPLOADS\.delete\(key\)/);
   assert.match(client,/deleteSourceById\(json\.documentId\)/);
   assert.match(client,/throw reason/);
+});
+
+test("preserves failed sources and allows abandoned drafts to be discarded",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(api,/status='parse_failed'/);
+  assert.match(api,/action === "discardInterview"/);
+  assert.match(api,/只有尚未启用的记录可以放弃/);
+  assert.match(client,/恢复未完成的解析/);
+  assert.match(client,/使用此来源重试/);
+  assert.match(client,/放弃这条记录/);
+});
+
+test("closes reminder lifecycle and derives the calendar alarm",async()=>{
+  const [client,api,calendar]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(api,/UPDATE reminders SET status='cancelled'/);
+  assert.match(api,/WHEN channel='ics' THEN 'ready'/);
+  assert.match(api,/interviews\.status='planned' THEN 'due'/);
+  assert.match(client,/item\.status === "cancelled" \? "已取消"/);
+  assert.match(calendar,/TRIGGER:-PT\$\{reminderOffset\}M/);
+  assert.doesNotMatch(calendar,/TRIGGER:-PT60M/);
+});
+
+test("backfills legacy versions and preserves entry navigation",async()=>{
+  const [client,server]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(server,/legacy_backfill/);
+  assert.match(server,/json_object/);
+  assert.match(client,/const openInterview = \(item: Item\) => \{\s*setHistory/s);
+  assert.match(client,/title=\{active\.company \|\| "待确认公司"\} back=\{back\}/);
+  assert.match(client,/active\.status === "completed" \? "完成复盘并归档" : pendingTask/);
 });

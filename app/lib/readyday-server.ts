@@ -51,6 +51,29 @@ export async function ensureUser(request: Request) {
   await env.DB.prepare("INSERT OR IGNORE INTO users VALUES (?,?,?,?)")
     .bind(user.id, user.email, user.name, Date.now())
     .run();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT OR IGNORE INTO interview_versions (id,interview_id,version,snapshot,reason,created_at)
+      SELECT 'legacy-' || interviews.id || '-' || interviews.current_version,
+        interviews.id,interviews.current_version,
+        json_object(
+          'id',interviews.id,'company',interviews.company,'role',interviews.role,
+          'starts_at',interviews.starts_at,'ends_at',interviews.ends_at,'arrival_at',interviews.arrival_at,
+          'timezone',interviews.timezone,'mode',interviews.mode,'location',interviews.location,
+          'meeting_url',interviews.meeting_url,'status',interviews.status,'current_version',interviews.current_version
+        ),'legacy_backfill',interviews.updated_at
+      FROM interviews
+      WHERE interviews.user_id=? AND interviews.status!='needs_review'
+        AND NOT EXISTS (
+          SELECT 1 FROM interview_versions
+          WHERE interview_versions.interview_id=interviews.id
+            AND interview_versions.version=interviews.current_version
+            AND interview_versions.reason!='parsed_draft'
+        )`).bind(user.id),
+    env.DB.prepare(`UPDATE reminders SET status='cancelled'
+      WHERE status IN ('planned','due','ready') AND interview_id IN (
+        SELECT id FROM interviews WHERE user_id=? AND status IN ('completed','archived')
+      )`).bind(user.id),
+  ]);
   return user;
 }
 
