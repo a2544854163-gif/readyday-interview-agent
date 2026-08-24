@@ -179,7 +179,7 @@ async function callOpenAIJSON(args: ModelArgs, apiKey: string) {
         },
       }),
     });
-  } catch {
+  } catch (error) {
     if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
       throw new Error("无法连接 OpenAI API，请检查当前网络或代理设置后重试");
     }
@@ -215,6 +215,21 @@ async function uploadBailianFile(baseUrl: string, apiKey: string, item: Record<s
   return payload.id;
 }
 
+async function deleteBailianFile(baseUrl: string, apiKey: string, fileId: string) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetch(`${baseUrl}/files/${encodeURIComponent(fileId)}`, {
+        method: "DELETE",
+        signal: AbortSignal.timeout(15_000),
+        headers: { authorization: `Bearer ${apiKey}` },
+      });
+      if (response.ok || response.status === 404) return;
+    } catch {
+      // Cleanup is retried once and must not replace the model result with a cleanup error.
+    }
+  }
+}
+
 async function callBailianJSON(args: ModelArgs, apiKey: string) {
   const runtime = aiEnv();
   const baseUrl = (runtime.BAILIAN_BASE_URL || "https://dashscope.aliyuncs.com/compatible-mode/v1").replace(/\/$/, "");
@@ -243,33 +258,37 @@ async function callBailianJSON(args: ModelArgs, apiKey: string) {
         : userContent,
     },
   ];
-  let response: Response;
   try {
-    response = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      signal: AbortSignal.timeout(fileId ? 90_000 : hasImage ? 60_000 : 45_000),
-      headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
-        messages,
-        response_format: { type: "json_object" },
-        enable_thinking: false,
-      }),
-    });
-  } catch {
-    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
-      throw new Error("连接阿里云百炼超时，请稍后重试");
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/chat/completions`, {
+        method: "POST",
+        signal: AbortSignal.timeout(fileId ? 90_000 : hasImage ? 60_000 : 45_000),
+        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model,
+          messages,
+          response_format: { type: "json_object" },
+          enable_thinking: false,
+        }),
+      });
+    } catch (error) {
+      if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+        throw new Error("连接阿里云百炼超时，请稍后重试");
+      }
+      throw new Error("阿里云百炼网络连接失败，请检查网络后重试");
     }
-    throw new Error("阿里云百炼网络连接失败，请检查网络后重试");
+    const payload = await response.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string };
+    };
+    if (!response.ok) throw new Error(payload.error?.message || "阿里云百炼服务暂时不可用");
+    const output = payload.choices?.[0]?.message?.content;
+    if (!output) throw new Error("阿里云百炼没有返回可解析结果");
+    return parseJSONOutput(output);
+  } finally {
+    if (fileId) await deleteBailianFile(baseUrl, apiKey, fileId);
   }
-  const payload = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-    error?: { message?: string };
-  };
-  if (!response.ok) throw new Error(payload.error?.message || "阿里云百炼服务暂时不可用");
-  const output = payload.choices?.[0]?.message?.content;
-  if (!output) throw new Error("阿里云百炼没有返回可解析结果");
-  return parseJSONOutput(output);
 }
 
 export async function modelJSON(args: ModelArgs) {

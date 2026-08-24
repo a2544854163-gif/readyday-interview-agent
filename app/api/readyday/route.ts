@@ -309,13 +309,11 @@ async function buildChangePreview(owned: Row, changeInput: Payload, userId: stri
   const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(userId).first<Row>();
   const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
   const reminders = channels.map((channel) => ({ channel, scheduled_at: channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), reminder_offset: reminderOffset }));
-  return { change: nextInterview, tasks, reminders, version: nextInterview.current_version, delta };
+  return { change: nextInterview, tasks, reminders, version: nextInterview.current_version, baseVersion: Number(owned.current_version || 1), delta };
 }
 
 async function state(request: Request) {
   const user = await ensureUser(request);
-  await env.DB.prepare("UPDATE reminders SET status='due' WHERE status='planned' AND channel IN ('in_app','browser') AND scheduled_at<=? AND interview_id IN (SELECT id FROM interviews WHERE user_id=?)")
-    .bind(new Date().toISOString(), user.id).run();
   const interviews = await all("SELECT * FROM interviews WHERE user_id=? ORDER BY updated_at DESC", user.id);
   const ids = interviews.map((item) => String(item.id));
   const marks = ids.map(() => "?").join(",") || "''";
@@ -336,12 +334,19 @@ async function state(request: Request) {
       interview.starts_at = ""; interview.ends_at = ""; interview.arrival_at = "";
     }
   }
+  const dayCheckRows = ids.length ? await all(`SELECT interview_id,payload FROM audit_logs WHERE user_id=? AND action='day_check_updated' AND interview_id IN (${marks}) ORDER BY created_at DESC,rowid DESC`, user.id, ...ids) : [];
+  const dayChecks: Record<string, boolean> = {};
+  for (const row of dayCheckRows) {
+    const interviewId = String(row.interview_id || "");
+    if (!interviewId || interviewId in dayChecks) continue;
+    dayChecks[interviewId] = Boolean(parseSnapshot(row.payload)?.completed);
+  }
   return {
     user,
     interviews,
     tasks: await all("SELECT tasks.* FROM tasks JOIN interviews ON interviews.id=tasks.interview_id WHERE interviews.user_id=? AND tasks.plan_version=interviews.current_version ORDER BY tasks.due_at,tasks.order_index", user.id),
     taskVersions: ids.length ? await all(`SELECT tasks.* FROM tasks WHERE interview_id IN (${marks}) ORDER BY interview_id,plan_version,order_index`, ...ids) : [],
-    reminders: ids.length ? await all(`SELECT * FROM reminders WHERE interview_id IN (${marks}) ORDER BY scheduled_at`, ...ids) : [],
+    reminders: ids.length ? await all(`SELECT id,interview_id,channel,scheduled_at,CASE WHEN status='planned' AND channel IN ('in_app','browser') AND scheduled_at<=? THEN 'due' ELSE status END status,detail FROM reminders WHERE interview_id IN (${marks}) ORDER BY scheduled_at`, new Date().toISOString(), ...ids) : [],
     memories: await all("SELECT * FROM memories WHERE user_id=? ORDER BY created_at DESC", user.id),
     reflections: ids.length ? await all(`SELECT * FROM reflections WHERE interview_id IN (${marks})`, ...ids) : [],
     sources: await all("SELECT id,interview_id,filename,content_type,source_text,status,created_at,CASE WHEN r2_key IS NULL THEN 0 ELSE 1 END has_file FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
@@ -349,6 +354,7 @@ async function state(request: Request) {
     interviewVersions,
     planVersions,
     reviewSnapshots,
+    dayChecks,
     system: aiStatus(),
   };
 }
@@ -449,6 +455,9 @@ export async function POST(request: Request) {
     } else if (action === "toggleTask") {
       if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能修改准备进度" }, { status: 400 });
       await env.DB.prepare("UPDATE tasks SET status=CASE WHEN status='completed' THEN 'pending' ELSE 'completed' END WHERE id=? AND interview_id=? AND plan_version=? AND status!='cancelled'").bind(String(body.taskId), id, Number(owned?.current_version || 1)).run();
+    } else if (action === "setDayCheck") {
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以更新面试日检查" }, { status: 400 });
+      await audit(user.id, id, "day_check_updated", { completed: Boolean(body.completed) });
     } else if (action === "enablePlan") {
       if (owned?.status !== "draft_plan") return Response.json({ error: "只有已确认的计划草稿可以启用" }, { status: 400 });
       const channels = Array.isArray(body.channels) ? body.channels.filter((channel: string) => ["in_app", "browser", "ics"].includes(channel)) : ["in_app"];
@@ -466,10 +475,20 @@ export async function POST(request: Request) {
     } else if (action === "previewChange") {
       if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能直接改期" }, { status: 400 });
       const preview = await buildChangePreview(owned!, body.change as Payload, user.id);
-      return Response.json({ preview, state: await state(request) });
+      const previewId = crypto.randomUUID();
+      const storedPreview = { ...preview, previewId, expiresAt: Date.now() + 15 * 60 * 1000 };
+      await env.DB.prepare("INSERT INTO audit_logs VALUES (?,?,?,?,?,?)")
+        .bind(previewId, user.id, id, "change_preview_created", JSON.stringify(storedPreview), Date.now()).run();
+      return Response.json({ preview: storedPreview, state: await state(request) });
     } else if (action === "applyChange") {
       if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能直接改期" }, { status: 400 });
-      const change = { ...owned, ...(body.change as Payload) };
+      const previewId = String(body.previewId || "");
+      const previewRow = previewId ? await env.DB.prepare("SELECT payload FROM audit_logs WHERE id=? AND user_id=? AND interview_id=? AND action='change_preview_created'").bind(previewId, user.id, id).first<Row>() : null;
+      const storedPreview = parseSnapshot(previewRow?.payload);
+      if (!storedPreview || Number(storedPreview.expiresAt || 0) < Date.now() || Number(storedPreview.baseVersion || 0) !== Number(owned?.current_version || 1)) {
+        return Response.json({ error: "变更预览已失效，请重新生成并确认" }, { status: 400 });
+      }
+      const change = { ...owned, ...(storedPreview.change as Payload) };
       const missing = requiredFields(change);
       if (missing.length) return Response.json({ error: `还需确认 ${missing.length} 项变更信息`, missingFields: missing }, { status: 400 });
       const version = Number(owned?.current_version || 1) + 1;
@@ -481,7 +500,7 @@ export async function POST(request: Request) {
       const endsAt = normalizeIso(change.ends_at, isoAt(startsAt, 60));
       const arrivalAt = isoAt(startsAt, change.mode === "offline" ? -30 : -10);
       const nextInterview = { ...owned, ...change, starts_at: startsAt, ends_at: endsAt, arrival_at: arrivalAt, current_version: version, status: "planned" };
-      const nextTasks: Payload[] = Array.isArray(body.tasks) ? body.tasks : [];
+      const nextTasks: Payload[] = Array.isArray(storedPreview.tasks) ? storedPreview.tasks : [];
       if (!nextTasks.length || nextTasks.length > 16) return Response.json({ error: "请先预览并确认新的准备任务" }, { status: 400 });
       const seenLineages = new Set<string>();
       for (const task of nextTasks) {
@@ -499,7 +518,7 @@ export async function POST(request: Request) {
       const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
       await env.DB.batch([
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(nextInterview), "user_confirmed_change", now),
-        env.DB.prepare("UPDATE interviews SET starts_at=?,ends_at=?,arrival_at=?,mode=?,location=?,meeting_url=?,status='planned',current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(startsAt, endsAt, arrivalAt, change.mode, change.location || "", change.meeting_url || "", version, now, id, user.id),
+        env.DB.prepare("UPDATE interviews SET starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='planned',current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(startsAt, endsAt, arrivalAt, change.timezone, change.mode, change.location || "", change.meeting_url || "", version, now, id, user.id),
         env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
         env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "active", now),
         env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
@@ -571,7 +590,7 @@ export async function POST(request: Request) {
     } else if (action === "deleteMemory") {
       await env.DB.prepare("DELETE FROM memories WHERE id=? AND user_id=?").bind(String(body.memoryId), user.id).run();
     } else if (action === "markReminderDelivered") {
-      await env.DB.prepare("UPDATE reminders SET status='delivered' WHERE id=? AND interview_id=? AND status='due'").bind(String(body.reminderId), id).run();
+      await env.DB.prepare("UPDATE reminders SET status='delivered' WHERE id=? AND interview_id=? AND ((status='due') OR (status='planned' AND scheduled_at<=?))").bind(String(body.reminderId), id, new Date().toISOString()).run();
     } else if (action === "deleteSource") {
       const sourceId = String(body.sourceId || "");
       const source = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).first<Row>();

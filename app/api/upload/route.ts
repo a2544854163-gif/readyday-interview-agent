@@ -17,10 +17,16 @@ export async function POST(request: Request) {
     const bytes = await file.arrayBuffer();
     await env.UPLOADS.put(key, bytes, { httpMetadata: { contentType: file.type } });
     const sourceText = file.type === "text/plain" ? new TextDecoder().decode(bytes) : null;
-    await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)")
-      .bind(id, user.id, null, file.name, file.type, key, sourceText, "uploaded", Date.now())
-      .run();
-    await audit(user.id, null, "source_uploaded", { id, filename: file.name, contentType: file.type, size: file.size });
+    try {
+      await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)")
+        .bind(id, user.id, null, file.name, file.type, key, sourceText, "uploaded", Date.now())
+        .run();
+    } catch (error) {
+      await env.UPLOADS.delete(key);
+      throw error;
+    }
+    try { await audit(user.id, null, "source_uploaded", { id, filename: file.name, contentType: file.type, size: file.size }); }
+    catch { /* The upload is authoritative; audit failure must not orphan or hide it. */ }
     return Response.json({
       documentId: id,
       filename: file.name,

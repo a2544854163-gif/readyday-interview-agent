@@ -79,10 +79,13 @@ test("closes terminal states and requires a confirmed change preview",async()=>{
 
 test("keeps cross-interview work isolated and shows global priority",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
-  assert.match(client,/const actionAt =/);
+  assert.match(client,/const actionKey =/);
+  assert.match(client,/item\.status === "planned".*return \[1,/);
+  assert.match(client,/return \[2, -Number\(item\.updated_at/);
   assert.match(client,/item\.status === "pending".*status === "planned"/);
   assert.match(client,/setNotes\(String\(data\?\.reflections\.find/);
-  assert.match(client,/setCheckDone\(false\)/);
+  assert.match(client,/data\?\.dayChecks\?\.\[active\.id\]/);
+  assert.match(client,/act\("setDayCheck"/);
   assert.match(client,/setChannels\(savedChannels\.length/);
   assert.match(client,/setMemoryChoices\(\{ reminder_offset: true, route_buffer: true \}\)/);
 });
@@ -99,4 +102,30 @@ test("validates AI structures, version task history and upload cleanup",async()=
   assert.match(client,/versionTasks/);
   assert.match(client,/deleteSourceById\(previousId\)/);
   assert.match(client,/setHistoryGlobal\(true\)/);
+});
+
+test("persists time zones, binds change previews and keeps GET state read-only",async()=>{
+  const api=await readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8");
+  assert.match(api,/UPDATE interviews SET starts_at=\?,ends_at=\?,arrival_at=\?,timezone=\?/);
+  assert.match(api,/change_preview_created/);
+  assert.match(api,/previewId/);
+  assert.match(api,/storedPreview\.tasks/);
+  assert.doesNotMatch(api,/Array\.isArray\(body\.tasks\)/);
+  assert.doesNotMatch(api,/UPDATE reminders SET status='due'/);
+  assert.match(api,/CASE WHEN status='planned'.*THEN 'due'/s);
+});
+
+test("handles provider failures and cleans up temporary files",async()=>{
+  const [client,server,upload]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.equal((server.match(/catch \(error\)/g)||[]).length>=2,true);
+  assert.match(server,/DELETE/);
+  assert.match(server,/deleteBailianFile/);
+  assert.match(server,/finally \{\s*if \(fileId\)/s);
+  assert.match(upload,/await env\.UPLOADS\.delete\(key\)/);
+  assert.match(client,/deleteSourceById\(json\.documentId\)/);
+  assert.match(client,/throw reason/);
 });
