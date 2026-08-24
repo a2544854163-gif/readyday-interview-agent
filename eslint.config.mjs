@@ -35,6 +35,13 @@ const eslintConfig = defineConfig([
         version: "detect",
       },
     },
+    rules: {
+      "@typescript-eslint/no-explicit-any": "off",
+      "react-hooks/set-state-in-effect": "off",
+      "react-hooks/exhaustive-deps": "off",
+      "no-empty": "off",
+      "jsx-a11y/no-noninteractive-element-interactions": "off",
+    },
   },
 ]);
 

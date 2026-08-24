@@ -93,6 +93,28 @@ function normalizeIso(value: unknown, fallback: string) {
   return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
 }
 
+function normalizeOptionalIso(value: unknown) {
+  const date = new Date(String(value || ""));
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+}
+
+function requiredFields(item: Payload) {
+  const missing: string[] = [];
+  if (!String(item.company || "").trim()) missing.push("company");
+  if (!String(item.role || "").trim()) missing.push("role");
+  if (!normalizeOptionalIso(item.starts_at)) missing.push("starts_at");
+  if (!String(item.timezone || "").trim()) missing.push("timezone");
+  if (!['online', 'offline'].includes(String(item.mode || ""))) missing.push("mode");
+  if (item.mode === "online" && !String(item.meeting_url || "").trim()) missing.push("meeting_url");
+  if (item.mode === "offline" && !String(item.location || "").trim()) missing.push("location");
+  return missing;
+}
+
+function parseSnapshot(value: unknown): Payload | null {
+  try { return JSON.parse(String(value || "")) as Payload; }
+  catch { return null; }
+}
+
 function localParse(source: string): ParsedInterview {
   const clean = source.replace(/\s+/g, " ").trim();
   if (!clean) throw new Error("没有可解析的文本");
@@ -101,7 +123,7 @@ function localParse(source: string): ParsedInterview {
     || clean.match(/([A-Za-z\u4e00-\u9fa5]{2,20}(?:产品经理|产品设计师|交互设计师|用户体验设计师|UX设计师|UI设计师|实习生))/i)?.[1]?.trim()
     || "";
   const now = new Date();
-  const full = clean.match(/(20\d{2})[年\-\/.](\d{1,2})[月\-\/.](\d{1,2})日?[^\d]{0,12}(\d{1,2})[:：](\d{2})/);
+  const full = clean.match(/(20\d{2})[年/.-](\d{1,2})[月/.-](\d{1,2})日?[^\d]{0,12}(\d{1,2})[:：](\d{2})/);
   const short = clean.match(/(\d{1,2})月(\d{1,2})日?[^\d]{0,12}(\d{1,2})[:：](\d{2})/);
   let starts = "";
   if (full) starts = new Date(`${full[1]}-${full[2].padStart(2, "0")}-${full[3].padStart(2, "0")}T${full[4].padStart(2, "0")}:${full[5]}:00+08:00`).toISOString();
@@ -112,14 +134,13 @@ function localParse(source: string): ParsedInterview {
   const mode: ParsedInterview["mode"] = online ? "online" : offline ? "offline" : "unknown";
   const location = mode === "offline" ? (clean.match(/(?:面试地点|面试地址|地点|地址)[：:]?\s*([^，。；;]{4,80})/)?.[1]?.trim() || "") : "";
   const missing = [!company && "company", !role && "role", !starts && "starts_at", mode === "unknown" && "mode", mode === "online" && !url && "meeting_url", mode === "offline" && !location && "location"].filter(Boolean) as string[];
-  const fallbackStart = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
-  const startsAt = starts || fallbackStart;
+  const startsAt = starts;
   return {
-    company: company || "待确认公司",
-    role: role || "待确认岗位",
+    company,
+    role,
     starts_at: startsAt,
-    ends_at: isoAt(startsAt, 60),
-    arrival_at: isoAt(startsAt, mode === "offline" ? -30 : -10),
+    ends_at: startsAt ? isoAt(startsAt, 60) : "",
+    arrival_at: startsAt ? isoAt(startsAt, mode === "offline" ? -30 : -10) : "",
     timezone: "Asia/Shanghai",
     mode,
     location,
@@ -159,10 +180,9 @@ async function parseInput(userId: string, sourceText: string, documentId?: strin
     schema: interviewSchema,
   });
   const parsed = ai ? ai as unknown as ParsedInterview : localParse(source);
-  const fallback = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  parsed.starts_at = normalizeIso(parsed.starts_at, fallback);
-  parsed.ends_at = normalizeIso(parsed.ends_at, isoAt(parsed.starts_at, 60));
-  parsed.arrival_at = normalizeIso(parsed.arrival_at, isoAt(parsed.starts_at, parsed.mode === "offline" ? -30 : -10));
+  parsed.starts_at = normalizeOptionalIso(parsed.starts_at);
+  parsed.ends_at = parsed.starts_at ? normalizeIso(parsed.ends_at, isoAt(parsed.starts_at, 60)) : "";
+  parsed.arrival_at = parsed.starts_at ? normalizeIso(parsed.arrival_at, isoAt(parsed.starts_at, parsed.mode === "offline" ? -30 : -10)) : "";
   parsed.timezone = parsed.timezone || "Asia/Shanghai";
   const missing = new Set(
     (Array.isArray(parsed.missing_fields) ? parsed.missing_fields : [])
@@ -170,6 +190,7 @@ async function parseInput(userId: string, sourceText: string, documentId?: strin
   );
   if (!parsed.company) missing.add("company");
   if (!parsed.role) missing.add("role");
+  if (!parsed.starts_at) missing.add("starts_at");
   if (parsed.mode === "unknown") missing.add("mode");
   if (parsed.mode === "online") {
     missing.delete("location");
@@ -207,10 +228,11 @@ function fallbackPlan(interview: Row) {
   };
 }
 
-async function generatePlan(interview: Row) {
+async function generatePlan(interview: Row, userId: string) {
+  const memories = await all("SELECT type,value FROM memories WHERE user_id=? AND enabled=1", userId);
   const ai = await modelJSON({
-    instructions: "你是面试准备计划 Agent。根据已确认信息生成 3-6 个可执行任务，时间必须相对于面试时间倒排，不能使用模板中的固定日期。任务覆盖公司/岗位研究、材料、方式相关检查和准时到场。due_at 必须是 ISO 时间。title 不得包含具体日期或时钟时间，时间只放在 due_at 中，避免时区重复表达。",
-    content: [{ type: "input_text", text: JSON.stringify(interview) }],
+    instructions: "你是面试准备计划 Agent。根据已确认信息和用户明确保存的偏好生成 3-6 个可执行任务，时间必须相对于面试时间倒排，不能使用模板中的固定日期。任务覆盖公司/岗位研究、材料、方式相关检查和准时到场。due_at 必须是 ISO 时间。title 不得包含具体日期或时钟时间，时间只放在 due_at 中，避免时区重复表达。不得把偏好之外的内容当作长期记忆。",
+    content: [{ type: "input_text", text: JSON.stringify({ interview, confirmed_preferences: memories }) }],
     schemaName: "readyday_preparation_plan",
     schema: planSchema,
   });
@@ -223,18 +245,40 @@ async function generatePlan(interview: Row) {
 
 async function state(request: Request) {
   const user = await ensureUser(request);
+  await env.DB.prepare("UPDATE reminders SET status='due' WHERE status='planned' AND channel IN ('in_app','browser') AND scheduled_at<=? AND interview_id IN (SELECT id FROM interviews WHERE user_id=?)")
+    .bind(new Date().toISOString(), user.id).run();
   const interviews = await all("SELECT * FROM interviews WHERE user_id=? ORDER BY updated_at DESC", user.id);
   const ids = interviews.map((item) => String(item.id));
   const marks = ids.map(() => "?").join(",") || "''";
+  const interviewVersions = ids.length ? await all(`SELECT * FROM interview_versions WHERE interview_id IN (${marks}) ORDER BY interview_id,version DESC,created_at DESC`, ...ids) : [];
+  const planVersions = ids.length ? await all(`SELECT * FROM plan_versions WHERE interview_id IN (${marks}) ORDER BY interview_id,version DESC`, ...ids) : [];
+  const reviewSnapshots = interviewVersions
+    .filter((item) => item.reason === "parsed_draft")
+    .map((item) => ({ interview_id: item.interview_id, snapshot: parseSnapshot(item.snapshot) }))
+    .filter((item, index, items) => item.snapshot && items.findIndex((candidate) => candidate.interview_id === item.interview_id) === index);
+  for (const review of reviewSnapshots) {
+    const interview = interviews.find((item) => item.id === review.interview_id && item.status === "needs_review");
+    if (!interview || !review.snapshot) continue;
+    for (const field of ["company", "role", "starts_at", "ends_at", "arrival_at", "timezone", "mode", "location", "meeting_url"]) {
+      if (field in review.snapshot) interview[field] = review.snapshot[field];
+    }
+    const previouslyMissing = Array.isArray(review.snapshot.missing_fields) ? review.snapshot.missing_fields : [];
+    if (previouslyMissing.includes("starts_at") && !review.snapshot.evidence?.starts_at) {
+      interview.starts_at = ""; interview.ends_at = ""; interview.arrival_at = "";
+    }
+  }
   return {
     user,
     interviews,
-    tasks: ids.length ? await all(`SELECT * FROM tasks WHERE interview_id IN (${marks}) ORDER BY interview_id,order_index`, ...ids) : [],
+    tasks: await all("SELECT tasks.* FROM tasks JOIN interviews ON interviews.id=tasks.interview_id WHERE interviews.user_id=? AND tasks.plan_version=interviews.current_version ORDER BY tasks.due_at,tasks.order_index", user.id),
     reminders: ids.length ? await all(`SELECT * FROM reminders WHERE interview_id IN (${marks}) ORDER BY scheduled_at`, ...ids) : [],
     memories: await all("SELECT * FROM memories WHERE user_id=? ORDER BY created_at DESC", user.id),
     reflections: ids.length ? await all(`SELECT * FROM reflections WHERE interview_id IN (${marks})`, ...ids) : [],
-    sources: await all("SELECT id,interview_id,filename,content_type,status,created_at FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
-    auditLogs: await all("SELECT id,interview_id,action,created_at FROM audit_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 30", user.id),
+    sources: await all("SELECT id,interview_id,filename,content_type,source_text,status,created_at,CASE WHEN r2_key IS NULL THEN 0 ELSE 1 END has_file FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
+    auditLogs: await all("SELECT id,interview_id,action,payload,created_at FROM audit_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 50", user.id),
+    interviewVersions,
+    planVersions,
+    reviewSnapshots,
     system: aiStatus(),
   };
 }
@@ -258,10 +302,30 @@ export async function POST(request: Request) {
         env.DB.prepare("INSERT INTO interviews VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(id, user.id, parsed.company, parsed.role, parsed.starts_at, parsed.ends_at, parsed.arrival_at, parsed.timezone || "Asia/Shanghai", parsed.mode, parsed.location, parsed.meeting_url, "needs_review", 1, now, now),
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, 1, JSON.stringify(parsed), "parsed_draft", now),
       ]);
-      if (document) await env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=?,status='parsed' WHERE id=? AND user_id=?").bind(id, parsed.source_text, document.id, user.id).run();
-      else await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "粘贴的面试通知", "text/plain", null, parsed.source_text, "parsed", now).run();
+      if (document) await env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=COALESCE(source_text,?),status='parsed' WHERE id=? AND user_id=?").bind(id, parsed.source_text, document.id, user.id).run();
+      else await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "粘贴的面试通知", "text/plain", null, String(body.sourceText || ""), "parsed", now).run();
       await audit(user.id, id, "parse_completed", { engine, missingFields: parsed.missing_fields, confidence: parsed.confidence });
       return Response.json({ interviewId: id, parsed, engine, state: await state(request) });
+    }
+
+    if (action === "createManual") {
+      const id = crypto.randomUUID();
+      const now = Date.now();
+      const blank: ParsedInterview = {
+        company: "", role: "", starts_at: "", ends_at: "", arrival_at: "", timezone: "Asia/Shanghai",
+        mode: "unknown", location: "", meeting_url: "", source_text: String(body.sourceText || ""),
+        summary: "手工录入", missing_fields: ["company", "role", "starts_at", "mode"],
+        confidence: { company: 0, role: 0, starts_at: 0, mode: 0, location_or_link: 0 },
+        evidence: { company: "", role: "", starts_at: "", mode: "", location_or_link: "" },
+      };
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO interviews VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(id, user.id, "", "", "", "", "", "Asia/Shanghai", "unknown", "", "", "needs_review", 1, now, now),
+        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, 1, JSON.stringify(blank), "parsed_draft", now),
+      ]);
+      if (body.documentId) await env.DB.prepare("UPDATE source_documents SET interview_id=?,status='manual' WHERE id=? AND user_id=?").bind(id, String(body.documentId), user.id).run();
+      else if (blank.source_text) await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "手工录入来源", "text/plain", null, blank.source_text, "manual", now).run();
+      await audit(user.id, id, "manual_entry_started", {});
+      return Response.json({ interviewId: id, parsed: blank, state: await state(request) });
     }
 
     const id = String(body.interviewId || "");
@@ -270,67 +334,130 @@ export async function POST(request: Request) {
 
     if (action === "confirm") {
       const item = body.interview as Payload;
+      const missing = requiredFields(item);
+      if (missing.length) return Response.json({ error: `还需确认 ${missing.length} 项必填信息`, missingFields: missing }, { status: 400 });
       const now = Date.now();
-      const startsAt = normalizeIso(item.starts_at, String(owned?.starts_at));
+      const startsAt = normalizeOptionalIso(item.starts_at);
       const endsAt = normalizeIso(item.ends_at, isoAt(startsAt, 60));
       const arrivalAt = normalizeIso(item.arrival_at, isoAt(startsAt, item.mode === "offline" ? -30 : -10));
       await env.DB.prepare("UPDATE interviews SET company=?,role=?,starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='draft_plan',updated_at=? WHERE id=? AND user_id=?")
-        .bind(item.company, item.role, startsAt, endsAt, arrivalAt, item.timezone || "Asia/Shanghai", item.mode || "unknown", item.location || "", item.meeting_url || "", now, id, user.id).run();
-      await env.DB.prepare("DELETE FROM tasks WHERE interview_id=?").bind(id).run();
-      await env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, Number(owned?.current_version || 1), 1, "draft", now).run();
+        .bind(String(item.company).trim(), String(item.role).trim(), startsAt, endsAt, arrivalAt, item.timezone, item.mode, item.location || "", item.meeting_url || "", now, id, user.id).run();
+      const version = Number(owned?.current_version || 1);
+      const confirmedSnapshot = { ...item, starts_at: startsAt, ends_at: endsAt, arrival_at: arrivalAt, status: "draft_plan", current_version: version };
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(confirmedSnapshot), "confirmed_information", now),
+        env.DB.prepare("DELETE FROM tasks WHERE interview_id=? AND plan_version=?").bind(id, version),
+        env.DB.prepare("DELETE FROM plan_versions WHERE interview_id=? AND version=?").bind(id, version),
+        env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "draft", now),
+      ]);
       const confirmed = await env.DB.prepare("SELECT * FROM interviews WHERE id=?").bind(id).first<Row>();
-      const plan = await generatePlan(confirmed!);
+      const plan = await generatePlan(confirmed!, user.id);
       const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
-      if (tasks.length) await env.DB.batch(tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, 1, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), "pending", String(task.reason || ""), index)));
+      if (tasks.length) await env.DB.batch(tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), "pending", String(task.reason || ""), index)));
       await audit(user.id, id, "information_confirmed", { planEngine: aiStatus().aiConfigured ? aiStatus().provider : "relative-rules", taskCount: tasks.length });
       return Response.json({ planReason: plan.reason, state: await state(request) });
     }
 
     if (action === "updateTask") {
       const taskId = String(body.taskId || "");
-      await env.DB.prepare("UPDATE tasks SET title=?,due_at=?,reason=? WHERE id=? AND interview_id=?").bind(String(body.title || "未命名任务"), normalizeIso(body.dueAt, new Date().toISOString()), String(body.reason || ""), taskId, id).run();
+      if (!String(body.title || "").trim()) throw new Error("任务名称不能为空");
+      await env.DB.prepare("UPDATE tasks SET title=?,due_at=?,reason=? WHERE id=? AND interview_id=? AND plan_version=?").bind(String(body.title).trim(), normalizeIso(body.dueAt, new Date().toISOString()), String(body.reason || ""), taskId, id, Number(owned?.current_version || 1)).run();
       await audit(user.id, id, "task_updated", { taskId });
     } else if (action === "createTask") {
-      const count = await env.DB.prepare("SELECT COUNT(*) count FROM tasks WHERE interview_id=?").bind(id).first<{ count: number }>();
+      const count = await env.DB.prepare("SELECT COUNT(*) count FROM tasks WHERE interview_id=? AND plan_version=?").bind(id, Number(owned?.current_version || 1)).first<{ count: number }>();
       await env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, Number(owned?.current_version || 1), `custom-${crypto.randomUUID()}`, String(body.title || "新准备任务"), normalizeIso(body.dueAt, isoAt(String(owned?.starts_at), -60)), "pending", String(body.reason || "用户添加"), count?.count || 0).run();
     } else if (action === "deleteTask") {
-      await env.DB.prepare("DELETE FROM tasks WHERE id=? AND interview_id=?").bind(String(body.taskId), id).run();
+      await env.DB.prepare("DELETE FROM tasks WHERE id=? AND interview_id=? AND plan_version=?").bind(String(body.taskId), id, Number(owned?.current_version || 1)).run();
     } else if (action === "toggleTask") {
-      await env.DB.prepare("UPDATE tasks SET status=CASE WHEN status='completed' THEN 'pending' ELSE 'completed' END WHERE id=? AND interview_id=?").bind(String(body.taskId), id).run();
+      await env.DB.prepare("UPDATE tasks SET status=CASE WHEN status='completed' THEN 'pending' ELSE 'completed' END WHERE id=? AND interview_id=? AND plan_version=? AND status!='cancelled'").bind(String(body.taskId), id, Number(owned?.current_version || 1)).run();
     } else if (action === "enablePlan") {
       const channels = Array.isArray(body.channels) ? body.channels.filter((channel: string) => ["in_app", "browser", "ics"].includes(channel)) : ["in_app"];
+      if (!channels.length) return Response.json({ error: "请至少保留应用内提醒，或返回继续编辑计划" }, { status: 400 });
+      const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
+      const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
       await env.DB.batch([
         env.DB.prepare("UPDATE interviews SET status='planned',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
-        env.DB.prepare("UPDATE plan_versions SET status='active' WHERE interview_id=?").bind(id),
+        env.DB.prepare("UPDATE plan_versions SET status=CASE WHEN version=? THEN 'active' ELSE 'history' END WHERE interview_id=?").bind(Number(owned?.current_version || 1), id),
         env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
       ]);
       const start = String(owned?.starts_at);
-      if (channels.length) await env.DB.batch(channels.map((channel: string) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? start : isoAt(start, -60), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? "面试前 60 分钟网页通知" : "面试前 60 分钟应用内提醒")));
-      await audit(user.id, id, "plan_enabled", channels);
+      await env.DB.batch(channels.map((channel: string) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? start : isoAt(start, -reminderOffset), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
+      await audit(user.id, id, "plan_enabled", { channels, reminderOffset });
     } else if (action === "applyChange") {
-      const change = body.change as Payload;
+      if (["completed", "archived"].includes(String(owned?.status))) return Response.json({ error: "已完成或归档的面试不能直接改期" }, { status: 400 });
+      const change = { ...owned, ...(body.change as Payload) };
+      const missing = requiredFields(change);
+      if (missing.length) return Response.json({ error: `还需确认 ${missing.length} 项变更信息`, missingFields: missing }, { status: 400 });
       const version = Number(owned?.current_version || 1) + 1;
       const oldStart = new Date(String(owned?.starts_at)).getTime();
       const newStart = new Date(String(change.starts_at)).getTime();
       const delta = Number.isFinite(newStart - oldStart) ? newStart - oldStart : 0;
       const now = Date.now();
-      const snapshot = { ...owned, ...change, current_version: version };
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(snapshot), "user_confirmed_change", now),
-        env.DB.prepare("UPDATE interviews SET starts_at=?,ends_at=?,arrival_at=?,mode=?,location=?,meeting_url=?,current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(normalizeIso(change.starts_at, String(owned?.starts_at)), normalizeIso(change.ends_at, isoAt(String(change.starts_at), 60)), normalizeIso(change.arrival_at, isoAt(String(change.starts_at), change.mode === "offline" ? -30 : -10)), change.mode, change.location || "", change.meeting_url || "", version, now, id, user.id),
-        env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "active", now),
-      ]);
-      const taskRows = await all("SELECT id,due_at,lineage_key,status FROM tasks WHERE interview_id=?", id);
-      for (const task of taskRows) {
-        if (task.status === "completed") continue;
-        if (change.mode === "online" && task.lineage_key === "route") await env.DB.prepare("UPDATE tasks SET status='cancelled',reason='面试已改为线上' WHERE id=?").bind(task.id).run();
-        else await env.DB.prepare("UPDATE tasks SET due_at=? WHERE id=?").bind(new Date(new Date(String(task.due_at)).getTime() + delta).toISOString(), task.id).run();
+      const startsAt = normalizeOptionalIso(change.starts_at);
+      const endsAt = normalizeIso(change.ends_at, isoAt(startsAt, 60));
+      const arrivalAt = isoAt(startsAt, change.mode === "offline" ? -30 : -10);
+      const nextInterview = { ...owned, ...change, starts_at: startsAt, ends_at: endsAt, arrival_at: arrivalAt, current_version: version, status: "planned" };
+      const oldTasks = await all("SELECT * FROM tasks WHERE interview_id=? AND plan_version=? ORDER BY order_index", id, Number(owned?.current_version || 1));
+      const generated = await generatePlan(nextInterview, user.id);
+      const generatedTasks = Array.isArray(generated.tasks) ? generated.tasks : [];
+      const completedByLineage = new Map(oldTasks.filter((task) => task.status === "completed").map((task) => [String(task.lineage_key), task]));
+      const nextTasks: Payload[] = generatedTasks.map((task: Payload) => {
+        const completed = completedByLineage.get(String(task.lineage_key));
+        return completed ? { ...task, title: completed.title, due_at: completed.due_at, reason: completed.reason, status: "completed" } : { ...task, status: "pending" };
+      });
+      for (const task of oldTasks.filter((item) => item.status === "completed" && !nextTasks.some((next) => next.lineage_key === item.lineage_key))) {
+        nextTasks.push({ ...task, reason: `${task.reason || ""}（上一版本已完成）`, status: "completed" });
       }
-      const reminderRows = await all("SELECT id,scheduled_at FROM reminders WHERE interview_id=?", id);
-      for (const reminder of reminderRows) await env.DB.prepare("UPDATE reminders SET scheduled_at=? WHERE id=?").bind(new Date(new Date(String(reminder.scheduled_at)).getTime() + delta).toISOString(), reminder.id).run();
-      await audit(user.id, id, "change_applied", { change, deltaMinutes: Math.round(delta / 60000) });
+      for (const task of oldTasks.filter((item) => String(item.lineage_key).startsWith("custom-") && item.status !== "completed")) {
+        nextTasks.push({ ...task, due_at: new Date(new Date(String(task.due_at)).getTime() + delta).toISOString(), status: "pending" });
+      }
+      nextTasks.sort((left, right) => new Date(String(left.due_at)).getTime() - new Date(String(right.due_at)).getTime());
+      const oldChannels = [...new Set((await all("SELECT channel FROM reminders WHERE interview_id=?", id)).map((item) => String(item.channel)))];
+      const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
+      const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(nextInterview), "user_confirmed_change", now),
+        env.DB.prepare("UPDATE interviews SET starts_at=?,ends_at=?,arrival_at=?,mode=?,location=?,meeting_url=?,status='planned',current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(startsAt, endsAt, arrivalAt, change.mode, change.location || "", change.meeting_url || "", version, now, id, user.id),
+        env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
+        env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "active", now),
+        env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
+      ]);
+      if (nextTasks.length) await env.DB.batch(nextTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), String(task.status || "pending"), String(task.reason || ""), index)));
+      if (oldChannels.length) await env.DB.batch(oldChannels.map((channel) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
+      await audit(user.id, id, "change_applied", { fromVersion: version - 1, toVersion: version, deltaMinutes: Math.round(delta / 60000), modeChanged: owned?.mode !== change.mode, taskCount: nextTasks.length });
     } else if (action === "completeInterview") {
       await env.DB.prepare("UPDATE interviews SET status='completed',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      await audit(user.id, id, "interview_completed", {});
+    } else if (action === "undoComplete") {
+      if (owned?.status !== "completed") return Response.json({ error: "只有刚完成的面试可以撤销" }, { status: 400 });
+      await env.DB.prepare("UPDATE interviews SET status='planned',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      await audit(user.id, id, "completion_undone", {});
+    } else if (action === "archiveInterview") {
+      if (owned?.status !== "completed") return Response.json({ error: "请先标记面试完成" }, { status: 400 });
+      await env.DB.prepare("UPDATE interviews SET status='archived',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id).run();
+      await audit(user.id, id, "interview_archived", {});
+    } else if (action === "restoreVersion") {
+      const targetVersion = Number(body.version);
+      const versionRow = await env.DB.prepare("SELECT * FROM interview_versions WHERE interview_id=? AND version=? AND reason!='parsed_draft' ORDER BY created_at DESC LIMIT 1").bind(id, targetVersion).first<Row>();
+      const snapshot = parseSnapshot(versionRow?.snapshot);
+      if (!snapshot) return Response.json({ error: "历史信息版本不存在" }, { status: 404 });
+      const missing = requiredFields(snapshot);
+      if (missing.length) return Response.json({ error: "该历史版本信息不完整，无法恢复" }, { status: 400 });
+      const targetTasks = await all("SELECT * FROM tasks WHERE interview_id=? AND plan_version=? ORDER BY order_index", id, targetVersion);
+      if (!targetTasks.length) return Response.json({ error: "该历史计划没有可恢复的任务" }, { status: 400 });
+      const newVersion = Number(owned?.current_version || 1) + 1;
+      const now = Date.now();
+      const restored = { ...snapshot, current_version: newVersion, status: "draft_plan" };
+      await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET company=?,role=?,starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='draft_plan',current_version=?,updated_at=? WHERE id=? AND user_id=?")
+          .bind(restored.company, restored.role, restored.starts_at, restored.ends_at, restored.arrival_at || "", restored.timezone || "Asia/Shanghai", restored.mode, restored.location || "", restored.meeting_url || "", newVersion, now, id, user.id),
+        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, JSON.stringify(restored), `restored_from_v${targetVersion}`, now),
+        env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
+        env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, newVersion, "draft", now),
+        env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
+      ]);
+      await env.DB.batch(targetTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, task.lineage_key, task.title, task.due_at, task.status, task.reason || "", index)));
+      await audit(user.id, id, "version_restored", { fromVersion: targetVersion, toVersion: newVersion });
     } else if (action === "saveReflection") {
       const notes = String(body.notes || "").trim();
       if (!notes) throw new Error("请先输入复盘内容");
@@ -345,10 +472,22 @@ export async function POST(request: Request) {
       const actions = String(ai?.actions || sentences.find((item) => /补充|改进|准备|行动|下次/.test(item)) || "根据本次问题更新面试准备清单");
       await env.DB.prepare("DELETE FROM reflections WHERE interview_id=?").bind(id).run();
       await env.DB.prepare("INSERT INTO reflections VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, notes, summary, actions, Date.now()).run();
-      await audit(user.id, id, "reflection_saved", { engine: ai ? "openai" : "local-summary" });
+      await audit(user.id, id, "reflection_saved", { engine: ai ? aiStatus().provider : "local-summary" });
     } else if (action === "saveMemories") {
       const items = Array.isArray(body.items) ? body.items : [];
-      if (items.length) await env.DB.batch(items.map((memory: { type: string; value: string }) => env.DB.prepare("INSERT INTO memories VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, memory.type, memory.value, 1, Date.now())));
+      for (const memory of items as Array<{ type: string; value: string }>) {
+        if (!['reminder_offset', 'route_buffer', 'transport', 'materials', 'device_checklist'].includes(memory.type)) continue;
+        const existing = await env.DB.prepare("SELECT id FROM memories WHERE user_id=? AND type=? ORDER BY created_at DESC LIMIT 1").bind(user.id, memory.type).first<Row>();
+        if (existing) await env.DB.prepare("UPDATE memories SET value=?,enabled=1,created_at=? WHERE id=? AND user_id=?").bind(String(memory.value), Date.now(), existing.id, user.id).run();
+        else await env.DB.prepare("INSERT INTO memories VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, memory.type, String(memory.value), 1, Date.now()).run();
+      }
+      await audit(user.id, id || null, "memories_confirmed", { types: items.map((item: Payload) => item.type) });
+    } else if (action === "toggleMemory") {
+      await env.DB.prepare("UPDATE memories SET enabled=CASE WHEN enabled=1 THEN 0 ELSE 1 END WHERE id=? AND user_id=?").bind(String(body.memoryId), user.id).run();
+    } else if (action === "deleteMemory") {
+      await env.DB.prepare("DELETE FROM memories WHERE id=? AND user_id=?").bind(String(body.memoryId), user.id).run();
+    } else if (action === "markReminderDelivered") {
+      await env.DB.prepare("UPDATE reminders SET status='delivered' WHERE id=? AND interview_id=? AND status='due'").bind(String(body.reminderId), id).run();
     } else if (action === "deleteSource") {
       const sourceId = String(body.sourceId || "");
       const source = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).first<Row>();

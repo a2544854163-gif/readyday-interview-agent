@@ -30,3 +30,32 @@ test("every product Button has an explicit action",async()=>{
   assert.ok(buttons.length>20);
   for(const match of buttons)assert.match(match[1],/onClick=/,`Button is missing onClick: ${match[0]}`);
 });
+
+test("blocks incomplete records and preserves local interview time",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/\+ 8 \* 3600000/);
+  assert.match(client,/\$\{value\}:00\+08:00/);
+  assert.match(client,/disabled=\{busy \|\| reviewMissing\.length > 0\}/);
+  assert.match(api,/const missing = requiredFields\(item\)/);
+  assert.match(api,/parsed\.starts_at = normalizeOptionalIso/);
+  assert.doesNotMatch(api,/Date\.now\(\) \+ 24 \* 60 \* 60 \* 1000/);
+});
+
+test("restores review metadata and keeps immutable plan versions",async()=>{
+  const [client,api,source]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/source/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(api,/reviewSnapshots/);
+  assert.match(api,/tasks\.plan_version=interviews\.current_version/);
+  assert.match(api,/action === "restoreVersion"/);
+  assert.match(api,/generatePlan\(nextInterview, user\.id\)/);
+  assert.doesNotMatch(api,/UPDATE tasks SET due_at=/);
+  assert.match(client,/恢复为新草稿/);
+  assert.match(client,/打开原文件对照/);
+  assert.match(source,/cache-control.*private, no-store/s);
+});

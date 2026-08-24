@@ -26,15 +26,22 @@ export async function ensureSchema() {
 
 export function currentUser(request: Request): ReadyDayUser {
   const platformId = request.headers.get("oai-authenticated-user-id");
+  const hostname = new URL(request.url).hostname;
+  const localPreview = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  if (!platformId && !localPreview) throw new Error("请先登录 ChatGPT 后继续使用 ReadyDay");
   const session = (request.headers.get("x-readyday-session") || "shared-demo")
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, "")
     .slice(0, 64);
   const id = platformId || `readyday-${session || "shared-demo"}`;
+  const encodedName = request.headers.get("oai-authenticated-user-full-name");
+  const displayName = encodedName && request.headers.get("oai-authenticated-user-full-name-encoding") === "percent-encoded-utf-8"
+    ? decodeURIComponent(encodedName)
+    : null;
   return {
     id,
     email: request.headers.get("oai-authenticated-user-email") || `${session || "demo"}@readyday.local`,
-    name: platformId ? "同学" : "体验用户",
+    name: platformId ? displayName || request.headers.get("oai-authenticated-user-email") || "同学" : "体验用户",
   };
 }
 
