@@ -16,4 +16,4 @@ interface R2Bucket{
   delete(key:string):Promise<void>;
 }
 interface Fetcher{fetch(request:Request):Promise<Response>}
-declare module "cloudflare:workers"{export const env:{DB:D1Database;UPLOADS:R2Bucket;ASSETS?:Fetcher;OPENAI_API_KEY?:string;OPENAI_MODEL?:string}}
+declare module "cloudflare:workers"{export const env:{DB:D1Database;UPLOADS:R2Bucket;ASSETS?:Fetcher;AI_PROVIDER?:string;DASHSCOPE_API_KEY?:string;BAILIAN_BASE_URL?:string;BAILIAN_MODEL?:string;BAILIAN_VISION_MODEL?:string;BAILIAN_DOCUMENT_MODEL?:string;OPENAI_API_KEY?:string;OPENAI_MODEL?:string}}

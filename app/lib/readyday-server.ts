@@ -66,36 +66,173 @@ export function toBase64(buffer: ArrayBuffer) {
   return btoa(binary);
 }
 
-export async function openAIJSON(args: {
+type ModelArgs = {
   instructions: string;
   content: Array<Record<string, unknown>>;
   schemaName: string;
   schema: Record<string, unknown>;
-}) {
-  const apiKey = env.OPENAI_API_KEY;
-  if (!apiKey) return null;
-  const response = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({
-      model: env.OPENAI_MODEL || "gpt-4o-mini",
-      store: false,
-      instructions: args.instructions,
-      input: [{ role: "user", content: args.content }],
-      text: {
-        format: {
-          type: "json_schema",
-          name: args.schemaName,
-          strict: true,
-          schema: args.schema,
+};
+
+type RuntimeAIEnv = typeof env & {
+  AI_PROVIDER?: string;
+  DASHSCOPE_API_KEY?: string;
+  BAILIAN_BASE_URL?: string;
+  BAILIAN_MODEL?: string;
+  BAILIAN_VISION_MODEL?: string;
+  BAILIAN_DOCUMENT_MODEL?: string;
+  OPENAI_API_KEY?: string;
+  OPENAI_MODEL?: string;
+};
+
+function aiEnv() {
+  return env as RuntimeAIEnv;
+}
+
+export function aiStatus() {
+  const runtime = aiEnv();
+  const provider = (runtime.AI_PROVIDER || (runtime.DASHSCOPE_API_KEY ? "bailian" : "openai")).toLowerCase();
+  const apiKey = provider === "bailian"
+    ? runtime.DASHSCOPE_API_KEY || runtime.OPENAI_API_KEY
+    : runtime.OPENAI_API_KEY;
+  const rawModel = provider === "bailian"
+    ? runtime.BAILIAN_MODEL || "qwen-plus"
+    : runtime.OPENAI_MODEL || "gpt-4o-mini";
+  return {
+    aiConfigured: Boolean(apiKey),
+    provider,
+    model: apiKey ? `${provider === "bailian" ? "百炼" : "OpenAI"} · ${rawModel}` : null,
+  };
+}
+
+function parseJSONOutput(value: string) {
+  const clean = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  return JSON.parse(clean) as Record<string, unknown>;
+}
+
+async function callOpenAIJSON(args: ModelArgs, apiKey: string) {
+  const runtime = aiEnv();
+  let response: Response;
+  try {
+    response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: AbortSignal.timeout(30_000),
+      headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model: runtime.OPENAI_MODEL || "gpt-4o-mini",
+        store: false,
+        instructions: args.instructions,
+        input: [{ role: "user", content: args.content }],
+        text: {
+          format: {
+            type: "json_schema",
+            name: args.schemaName,
+            strict: true,
+            schema: args.schema,
+          },
         },
-      },
-    }),
-  });
+      }),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      throw new Error("无法连接 OpenAI API，请检查当前网络或代理设置后重试");
+    }
+    throw new Error("OpenAI API 网络连接失败，请检查当前网络或代理设置后重试");
+  }
   const payload = await response.json() as { output_text?: string; error?: { message?: string } };
   if (!response.ok) throw new Error(payload.error?.message || "AI 服务暂时不可用");
   if (!payload.output_text) throw new Error("AI 没有返回可解析结果");
-  return JSON.parse(payload.output_text) as Record<string, unknown>;
+  return parseJSONOutput(payload.output_text);
+}
+
+function dataUrlToBlob(dataUrl: string) {
+  const match = dataUrl.match(/^data:([^;,]+);base64,(.+)$/s);
+  if (!match) throw new Error("上传文件编码无效，请重新上传");
+  const binary = atob(match[2]);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return new Blob([bytes], { type: match[1] });
+}
+
+async function uploadBailianFile(baseUrl: string, apiKey: string, item: Record<string, unknown>) {
+  const form = new FormData();
+  form.append("purpose", "file-extract");
+  form.append("file", dataUrlToBlob(String(item.file_data || "")), String(item.filename || "interview.pdf"));
+  const response = await fetch(`${baseUrl}/files`, {
+    method: "POST",
+    signal: AbortSignal.timeout(60_000),
+    headers: { authorization: `Bearer ${apiKey}` },
+    body: form,
+  });
+  const payload = await response.json() as { id?: string; error?: { message?: string } };
+  if (!response.ok || !payload.id) throw new Error(payload.error?.message || "百炼无法读取该文档，请重新上传");
+  return payload.id;
+}
+
+async function callBailianJSON(args: ModelArgs, apiKey: string) {
+  const runtime = aiEnv();
+  const baseUrl = (runtime.BAILIAN_BASE_URL || "https://dashscope.aliyuncs.com/compatible-mode/v1").replace(/\/$/, "");
+  const fileItem = args.content.find((item) => item.type === "input_file");
+  const hasImage = args.content.some((item) => item.type === "input_image");
+  const fileId = fileItem ? await uploadBailianFile(baseUrl, apiKey, fileItem) : null;
+  const model = fileId
+    ? runtime.BAILIAN_DOCUMENT_MODEL || "qwen-long"
+    : hasImage
+      ? runtime.BAILIAN_VISION_MODEL || "qwen-vl-plus"
+      : runtime.BAILIAN_MODEL || "qwen-plus";
+  const userContent = args.content.flatMap((item) => {
+    if (item.type === "input_text") return [{ type: "text", text: String(item.text || "") }];
+    if (item.type === "input_image") return [{ type: "image_url", image_url: { url: String(item.image_url || "") } }];
+    return [];
+  });
+  if (!userContent.length) userContent.push({ type: "text", text: "请解析上传的面试通知文件。" });
+  const schemaInstruction = `${args.instructions}\n请只输出 JSON 对象，不要输出 Markdown。结果必须符合以下 JSON Schema：\n${JSON.stringify(args.schema)}`;
+  const messages: Array<Record<string, unknown>> = [
+    { role: "system", content: schemaInstruction },
+    ...(fileId ? [{ role: "system", content: `fileid://${fileId}` }] : []),
+    {
+      role: "user",
+      content: fileId
+        ? userContent.map((item) => "text" in item ? String(item.text) : "").filter(Boolean).join("\n") || "请解析上传的面试通知文件。"
+        : userContent,
+    },
+  ];
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      signal: AbortSignal.timeout(fileId ? 90_000 : hasImage ? 60_000 : 45_000),
+      headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model,
+        messages,
+        response_format: { type: "json_object" },
+        enable_thinking: false,
+      }),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      throw new Error("连接阿里云百炼超时，请稍后重试");
+    }
+    throw new Error("阿里云百炼网络连接失败，请检查网络后重试");
+  }
+  const payload = await response.json() as {
+    choices?: Array<{ message?: { content?: string } }>;
+    error?: { message?: string };
+  };
+  if (!response.ok) throw new Error(payload.error?.message || "阿里云百炼服务暂时不可用");
+  const output = payload.choices?.[0]?.message?.content;
+  if (!output) throw new Error("阿里云百炼没有返回可解析结果");
+  return parseJSONOutput(output);
+}
+
+export async function modelJSON(args: ModelArgs) {
+  const runtime = aiEnv();
+  const status = aiStatus();
+  if (!status.aiConfigured) return null;
+  if (status.provider === "bailian") {
+    return callBailianJSON(args, runtime.DASHSCOPE_API_KEY || runtime.OPENAI_API_KEY!);
+  }
+  return callOpenAIJSON(args, runtime.OPENAI_API_KEY!);
 }
 
 export function isoAt(base: string, deltaMinutes: number) {

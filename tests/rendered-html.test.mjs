@@ -9,16 +9,17 @@ test("build contains the ReadyDay product shell", async()=>{
 });
 
 test("includes real input, editable tasks, reminders and versioned backend actions",async()=>{
-  const [client,api,upload,calendar,schema]=await Promise.all([
+  const [client,api,server,upload,calendar,schema]=await Promise.all([
     readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
     readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
     readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
   for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource"])assert.match(api,new RegExp(action));
   for(const view of ["导入面试通知","核对面试信息","查看变更影响","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
-  assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(api,/OPENAI_API_KEY/); assert.doesNotMatch(api,/星河科技/);
+  assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
   assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
 });

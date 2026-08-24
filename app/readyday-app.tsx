@@ -12,7 +12,7 @@ type AppState = {
   reflections: Item[];
   sources: Item[];
   auditLogs: Item[];
-  system: { aiConfigured: boolean; model: string | null };
+  system: { aiConfigured: boolean; provider: string; model: string | null };
 };
 type View = "today" | "interviews" | "import" | "parsing" | "review" | "plan" | "actions" | "detail" | "day" | "change" | "impact" | "reflection" | "memory" | "reminders" | "privacy" | "sources" | "history" | "error";
 
@@ -206,7 +206,7 @@ export function ReadyDayApp() {
       {toast && <div className="rd-toast">{toast}</div>}
       {view === "today" && <>
         <Header title={`你好，${data?.user.name || "同学"}`} action="＋ 导入" onAction={() => go("import")} />
-        {!data?.system.aiConfigured && <Card tone="amber"><b>真实模型尚未连接</b><p>文本会使用本地结构化解析；图片和 PDF 需要配置 OpenAI API。</p></Card>}
+        {!data?.system.aiConfigured && <Card tone="amber"><b>真实模型尚未连接</b><p>文本会使用本地结构化解析；图片和 PDF 需要配置服务端模型密钥。</p></Card>}
         {!hasInterviews ? <Empty title="还没有面试记录" body="导入一份真实通知，ReadyDay 会从你的内容开始建立计划。" action="导入通知" onAction={() => go("import")} /> : <>
           <Pill>下一步</Pill>
           <Card tone="green"><small>{active?.company} · {active?.role}</small><h2>{pendingTask?.title || (active?.status === "needs_review" ? "继续核对面试信息" : "准备已经完成")}</h2><p>{fmt(active?.starts_at)}</p><Button onClick={() => go(active?.status === "needs_review" ? "review" : "detail")}>{active?.status === "needs_review" ? "继续核对" : "查看面试"}</Button></Card>
@@ -329,7 +329,7 @@ export function ReadyDayApp() {
 
       {view === "error" && <><Header title="解析遇到问题" back={back} /><div className="center-state error"><div className="error-orbit">!</div><h2>没有生成伪造结果</h2><p>原始输入和上传文件仍然保留</p></div><Card tone="red"><b>{error || "解析失败"}</b><p>{data?.system.aiConfigured ? "可以重试或改为手工录入" : "连接模型后即可解析图片与 PDF；文本仍可使用本地解析"}</p></Card><Button onClick={() => setView("import")}>返回并重试</Button><Button kind="secondary" onClick={() => { const blank = { id: crypto.randomUUID(), company: "", role: "", starts_at: new Date(Date.now() + 86400000).toISOString(), ends_at: new Date(Date.now() + 90000000).toISOString(), arrival_at: new Date(Date.now() + 84600000).toISOString(), timezone: "Asia/Shanghai", mode: "unknown", location: "", meeting_url: "" }; setDraft(blank); notify("请从导入页输入至少一段文本后再解析"); setView("import"); }}>改为文本或手工输入</Button></>}
     </section>
-    <aside className="experience-panel"><Pill>{data?.system.aiConfigured ? "OpenAI 已连接" : "模型待连接"}</Pill><h2>现在的输入和动作，<br />都会影响真实数据。</h2><p>新版本不会再把任意内容替换成星河科技示例。你可以输入不同公司、日期和方式，对比解析与计划结果。</p><ol><li>输入真实文本或上传文件</li><li>检查来源证据和置信度</li><li>编辑任务并下载 ICS</li><li>改期后核对任务时间变化</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside>
+    <aside className="experience-panel"><Pill>{data?.system.aiConfigured ? (data.system.provider === "bailian" ? "百炼已连接" : "OpenAI 已连接") : "模型待连接"}</Pill><h2>现在的输入和动作，<br />都会影响真实数据。</h2><p>新版本不会再把任意内容替换成星河科技示例。你可以输入不同公司、日期和方式，对比解析与计划结果。</p><ol><li>输入真实文本或上传文件</li><li>检查来源证据和置信度</li><li>编辑任务并下载 ICS</li><li>改期后核对任务时间变化</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside>
   </main>;
 }
 

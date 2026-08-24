@@ -8,6 +8,12 @@ interface Env {
   UPLOADS: R2Bucket;
   OPENAI_API_KEY?: string;
   OPENAI_MODEL?: string;
+  AI_PROVIDER?: string;
+  DASHSCOPE_API_KEY?: string;
+  BAILIAN_BASE_URL?: string;
+  BAILIAN_MODEL?: string;
+  BAILIAN_VISION_MODEL?: string;
+  BAILIAN_DOCUMENT_MODEL?: string;
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
