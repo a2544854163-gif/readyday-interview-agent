@@ -81,8 +81,9 @@ test("closes terminal states and requires a confirmed change preview",async()=>{
 test("keeps cross-interview work isolated and shows global priority",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
   assert.match(client,/const actionKey =/);
-  assert.match(client,/item\.status === "planned".*return \[1,/);
-  assert.match(client,/return \[2, -Number\(item\.updated_at/);
+  assert.match(client,/item\.status === "completed".*return \[0,/);
+  assert.match(client,/item\.status === "planned".*return \[2,/);
+  assert.match(client,/return \[3, -Number\(item\.updated_at/);
   assert.match(client,/item\.status === "pending".*status === "planned"/);
   assert.match(client,/setNotes\(String\(data\?\.reflections\.find/);
   assert.match(client,/data\?\.dayChecks\?\.\[active\.id\]/);
@@ -153,7 +154,8 @@ test("closes reminder lifecycle and derives the calendar alarm",async()=>{
   assert.match(api,/UPDATE reminders SET status='cancelled'/);
   assert.match(api,/WHEN channel='ics' THEN 'ready'/);
   assert.match(api,/interviews\.status='planned' THEN 'due'/);
-  assert.match(client,/item\.status === "cancelled" \? "已取消"/);
+  assert.match(client,/activeReminders/);
+  assert.match(client,/历史提醒已自动结束/);
   assert.match(calendar,/TRIGGER:-PT\$\{reminderOffset\}M/);
   assert.doesNotMatch(calendar,/TRIGGER:-PT60M/);
 });
@@ -168,4 +170,27 @@ test("backfills legacy versions and preserves entry navigation",async()=>{
   assert.match(client,/const openInterview = \(item: Item\) => \{\s*setHistory/s);
   assert.match(client,/title=\{active\.company \|\| "待确认公司"\} back=\{back\}/);
   assert.match(client,/active\.status === "completed" \? "完成复盘并归档" : pendingTask/);
+});
+
+test("keeps plan confirmation atomic and blocks empty plans",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  const confirmStart=api.indexOf('if (action === "confirm")');
+  const confirmEnd=api.indexOf('if (action === "updateTask")');
+  const confirmBlock=api.slice(confirmStart,confirmEnd);
+  assert.ok(confirmBlock.indexOf("await generatePlan")<confirmBlock.indexOf("UPDATE interviews SET"));
+  assert.match(confirmBlock,/\.\.\.tasks\.map/);
+  assert.match(api,/SELECT COUNT\(\*\) count FROM tasks WHERE interview_id=\? AND plan_version=\? AND status!='cancelled'/);
+  assert.match(api,/请至少保留一项准备任务后再启用计划/);
+  assert.match(client,/至少保留 1 项任务/);
+});
+
+test("normalizes terminal navigation and disambiguates record lists",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/completeInterview[\s\S]*?setHistory\(\["detail"\]\); setView\("reflection"\)/);
+  assert.match(client,/restoreVersion[\s\S]*?setHistory\(\["interviews"\]\); setView\("plan"\)/);
+  assert.match(client,/interview\?\.role \|\| "待确认岗位"/);
+  assert.match(client,/interview \? `\$\{interview\.company/);
 });

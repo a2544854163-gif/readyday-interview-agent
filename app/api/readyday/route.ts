@@ -442,20 +442,28 @@ export async function POST(request: Request) {
       const startsAt = normalizeOptionalIso(item.starts_at);
       const endsAt = normalizeIso(item.ends_at, isoAt(startsAt, 60));
       const arrivalAt = normalizeIso(item.arrival_at, isoAt(startsAt, item.mode === "offline" ? -30 : -10));
-      await env.DB.prepare("UPDATE interviews SET company=?,role=?,starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='draft_plan',updated_at=? WHERE id=? AND user_id=?")
-        .bind(String(item.company).trim(), String(item.role).trim(), startsAt, endsAt, arrivalAt, item.timezone, item.mode, item.location || "", item.meeting_url || "", now, id, user.id).run();
       const version = Number(owned?.current_version || 1);
-      const confirmedSnapshot = { ...item, starts_at: startsAt, ends_at: endsAt, arrival_at: arrivalAt, status: "draft_plan", current_version: version };
+      const confirmedSnapshot = {
+        ...owned,
+        ...item,
+        company: String(item.company).trim(), role: String(item.role).trim(),
+        starts_at: startsAt, ends_at: endsAt, arrival_at: arrivalAt,
+        location: item.location || "", meeting_url: item.meeting_url || "",
+        status: "draft_plan", current_version: version,
+      };
+      // Generate first: an AI outage must leave the still-reviewable record untouched.
+      const plan = await generatePlan(confirmedSnapshot as Row, user.id);
+      const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
+      if (!tasks.length) return Response.json({ error: "计划没有生成有效任务，请重试或稍后手工创建" }, { status: 503 });
       await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET company=?,role=?,starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='draft_plan',updated_at=? WHERE id=? AND user_id=?")
+          .bind(confirmedSnapshot.company, confirmedSnapshot.role, startsAt, endsAt, arrivalAt, item.timezone, item.mode, confirmedSnapshot.location, confirmedSnapshot.meeting_url, now, id, user.id),
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(confirmedSnapshot), "confirmed_information", now),
         env.DB.prepare("DELETE FROM tasks WHERE interview_id=? AND plan_version=?").bind(id, version),
         env.DB.prepare("DELETE FROM plan_versions WHERE interview_id=? AND version=?").bind(id, version),
         env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "draft", now),
+        ...tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), "pending", String(task.reason || ""), index)),
       ]);
-      const confirmed = await env.DB.prepare("SELECT * FROM interviews WHERE id=?").bind(id).first<Row>();
-      const plan = await generatePlan(confirmed!, user.id);
-      const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
-      if (tasks.length) await env.DB.batch(tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), "pending", String(task.reason || ""), index)));
       await audit(user.id, id, "information_confirmed", { planEngine: aiStatus().aiConfigured ? aiStatus().provider : "relative-rules", taskCount: tasks.length });
       return Response.json({ planReason: plan.reason, state: await state(request) });
     }
@@ -485,6 +493,8 @@ export async function POST(request: Request) {
       await audit(user.id, id, "day_check_updated", { completed: Boolean(body.completed) });
     } else if (action === "enablePlan") {
       if (owned?.status !== "draft_plan") return Response.json({ error: "只有已确认的计划草稿可以启用" }, { status: 400 });
+      const taskCount = await env.DB.prepare("SELECT COUNT(*) count FROM tasks WHERE interview_id=? AND plan_version=? AND status!='cancelled'").bind(id, Number(owned.current_version || 1)).first<{ count: number }>();
+      if (!taskCount?.count) return Response.json({ error: "请至少保留一项准备任务后再启用计划" }, { status: 400 });
       const channels = Array.isArray(body.channels) ? body.channels.filter((channel: string) => ["in_app", "browser", "ics"].includes(channel)) : ["in_app"];
       if (!channels.length) return Response.json({ error: "请至少保留应用内提醒，或返回继续编辑计划" }, { status: 400 });
       const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
