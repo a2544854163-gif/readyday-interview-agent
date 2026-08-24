@@ -1,5 +1,35 @@
 import { env } from "cloudflare:workers";
-export async function POST(request:Request){
-  try{ const form=await request.formData(),file=form.get("file"); if(!(file instanceof File))return Response.json({error:"请选择文件"},{status:400}); if(file.size>12*1024*1024)return Response.json({error:"文件不能超过 12MB"},{status:400}); const allowed=["image/jpeg","image/png","image/webp","application/pdf","text/plain"]; if(!allowed.includes(file.type))return Response.json({error:"暂不支持该文件格式"},{status:400}); const key=`uploads/${Date.now()}-${crypto.randomUUID()}-${file.name}`; await env.UPLOADS.put(key,await file.arrayBuffer(),{httpMetadata:{contentType:file.type}}); return Response.json({filename:file.name,contentType:file.type,size:file.size,key,status:"uploaded"}); }
-  catch(e){return Response.json({error:e instanceof Error?e.message:"上传失败"},{status:500});}
+import { audit, ensureUser } from "../../lib/readyday-server";
+
+const allowed = ["image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain"];
+
+export async function POST(request: Request) {
+  try {
+    const user = await ensureUser(request);
+    const form = await request.formData();
+    const file = form.get("file");
+    if (!(file instanceof File)) return Response.json({ error: "请选择文件" }, { status: 400 });
+    if (file.size > 12 * 1024 * 1024) return Response.json({ error: "文件不能超过 12MB" }, { status: 400 });
+    if (!allowed.includes(file.type)) return Response.json({ error: "支持 JPG、PNG、WebP、PDF 和 TXT" }, { status: 400 });
+
+    const id = crypto.randomUUID();
+    const key = `uploads/${user.id}/${Date.now()}-${id}-${file.name}`;
+    const bytes = await file.arrayBuffer();
+    await env.UPLOADS.put(key, bytes, { httpMetadata: { contentType: file.type } });
+    const sourceText = file.type === "text/plain" ? new TextDecoder().decode(bytes) : null;
+    await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)")
+      .bind(id, user.id, null, file.name, file.type, key, sourceText, "uploaded", Date.now())
+      .run();
+    await audit(user.id, null, "source_uploaded", { id, filename: file.name, contentType: file.type, size: file.size });
+    return Response.json({
+      documentId: id,
+      filename: file.name,
+      contentType: file.type,
+      size: file.size,
+      status: "uploaded",
+      extractedText: sourceText,
+    });
+  } catch (error) {
+    return Response.json({ error: error instanceof Error ? error.message : "上传失败" }, { status: 500 });
+  }
 }

@@ -1,0 +1,1 @@
+CREATE INDEX `idx_sources_user_created` ON `source_documents` (`user_id`,`created_at`);

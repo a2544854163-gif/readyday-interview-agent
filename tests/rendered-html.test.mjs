@@ -8,14 +8,24 @@ test("build contains the ReadyDay product shell", async()=>{
   assert.match(page,/ReadyDayApp/); assert.match(layout,/ReadyDay｜校招面试任务 AI Agent/); assert.doesNotMatch(page+layout,/codex-preview|Your site is taking shape/);
 });
 
-test("includes the complete task flow and backend routes",async()=>{
-  const [client,api,upload,schema]=await Promise.all([
+test("includes real input, editable tasks, reminders and versioned backend actions",async()=>{
+  const [client,api,upload,calendar,schema]=await Promise.all([
     readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
     readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
-  for(const action of ["parse","confirm","enablePlan","applyChange","completeInterview","saveReflection","saveMemories"])assert.match(api,new RegExp(action));
+  for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource"])assert.match(api,new RegExp(action));
   for(const view of ["导入面试通知","核对面试信息","查看变更影响","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
-  assert.match(upload,/UPLOADS\.put/); assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
+  assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(api,/OPENAI_API_KEY/); assert.doesNotMatch(api,/星河科技/);
+  assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
+  assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
+});
+
+test("every product Button has an explicit action",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  const buttons=[...client.matchAll(/<Button\b([^>]*)>/g)];
+  assert.ok(buttons.length>20);
+  for(const match of buttons)assert.match(match[1],/onClick=/,`Button is missing onClick: ${match[0]}`);
 });

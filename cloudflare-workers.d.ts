@@ -9,6 +9,11 @@ interface D1Database{
   prepare(sql:string):D1PreparedStatement;
   batch<T=unknown>(statements:D1PreparedStatement[]):Promise<D1Result<T>[]>;
 }
-interface R2Bucket{put(key:string,value:ArrayBuffer|ReadableStream,options?:Record<string,unknown>):Promise<unknown>}
+interface R2ObjectBody{arrayBuffer():Promise<ArrayBuffer>;text():Promise<string>;httpMetadata?:{contentType?:string}}
+interface R2Bucket{
+  put(key:string,value:ArrayBuffer|ReadableStream,options?:Record<string,unknown>):Promise<unknown>;
+  get(key:string):Promise<R2ObjectBody|null>;
+  delete(key:string):Promise<void>;
+}
 interface Fetcher{fetch(request:Request):Promise<Response>}
-declare module "cloudflare:workers"{export const env:{DB:D1Database;UPLOADS:R2Bucket;ASSETS?:Fetcher}}
+declare module "cloudflare:workers"{export const env:{DB:D1Database;UPLOADS:R2Bucket;ASSETS?:Fetcher;OPENAI_API_KEY?:string;OPENAI_MODEL?:string}}
