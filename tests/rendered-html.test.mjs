@@ -8,6 +8,13 @@ test("build contains the ReadyDay product shell", async()=>{
   assert.match(page,/ReadyDayApp/); assert.match(layout,/ReadyDay｜校招面试任务 AI Agent/); assert.doesNotMatch(page+layout,/codex-preview|Your site is taking shape/);
 });
 
+test("contains long imported text inside the mobile canvas",async()=>{
+  const css=await readFile(new URL("../app/globals.css",import.meta.url),"utf8");
+  assert.match(css,/\.app-scroll>\*\{min-width:0;max-width:100%\}/);
+  assert.match(css,/\.source-copy\{position:relative;z-index:0;display:block;width:100%;max-width:100%;overflow-wrap:anywhere;word-break:break-word\}/);
+  assert.match(css,/h1,h2,h3,p,b,small,span,li,label,button \{ overflow-wrap:anywhere; \}/);
+});
+
 test("includes real input, editable tasks, reminders and versioned backend actions",async()=>{
   const [client,api,server,upload,calendar,schema]=await Promise.all([
     readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
