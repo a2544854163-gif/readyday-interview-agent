@@ -427,6 +427,23 @@ async function generatePlan(interview: Row, userId: string, suppliedJD?: Payload
   return { reason: String(plan.reason || fallbackPlan(interview, jdAnalysis).reason), tasks: normalized };
 }
 
+async function findScheduleConflicts(userId: string, target: Payload, excludeId: string) {
+  const targetStart = new Date(String(target.starts_at || "")).getTime();
+  const targetEnd = new Date(String(target.ends_at || isoAt(String(target.starts_at), 60))).getTime();
+  const targetArrival = new Date(String(target.arrival_at || isoAt(String(target.starts_at), target.mode === "offline" ? -30 : -10))).getTime();
+  if (![targetStart, targetEnd, targetArrival].every(Number.isFinite)) return [];
+  const candidates = await all("SELECT id,company,role,starts_at,ends_at,arrival_at,timezone,mode,status FROM interviews WHERE user_id=? AND id<>? AND status NOT IN ('completed','archived')", userId, excludeId);
+  return candidates.flatMap((item) => {
+    const otherStart = new Date(String(item.starts_at || "")).getTime();
+    const otherEnd = new Date(String(item.ends_at || isoAt(String(item.starts_at), 60))).getTime();
+    const otherArrival = new Date(String(item.arrival_at || isoAt(String(item.starts_at), item.mode === "offline" ? -30 : -10))).getTime();
+    if (![otherStart, otherEnd, otherArrival].every(Number.isFinite)) return [];
+    const direct = targetStart < otherEnd && targetEnd > otherStart;
+    const buffer = targetArrival < otherEnd && targetEnd > otherArrival;
+    return direct || buffer ? [{ id: item.id, company: item.company, role: item.role, starts_at: item.starts_at, ends_at: item.ends_at, timezone: item.timezone, severity: direct ? "direct" : "buffer" }] : [];
+  });
+}
+
 async function buildChangePreview(owned: Row, changeInput: Payload, userId: string) {
   const change = { ...owned, ...changeInput };
   const missing = requiredFields(change);
@@ -461,7 +478,14 @@ async function buildChangePreview(owned: Row, changeInput: Payload, userId: stri
   const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(userId).first<Row>();
   const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
   const reminders = channels.map((channel) => ({ channel, scheduled_at: channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), reminder_offset: reminderOffset }));
-  return { change: nextInterview, tasks, reminders, version: nextInterview.current_version, baseVersion: Number(owned.current_version || 1), delta };
+  const conflicts = await findScheduleConflicts(userId, nextInterview, String(owned.id));
+  const impactSummary = {
+    rescheduledTaskCount: tasks.filter((task) => task.status === "pending").length,
+    completedPreservedCount: tasks.filter((task) => task.status === "completed").length,
+    reminderCount: reminders.length,
+    oldVersionPreserved: true,
+  };
+  return { change: nextInterview, tasks, reminders, conflicts, impactSummary, version: nextInterview.current_version, baseVersion: Number(owned.current_version || 1), delta };
 }
 
 async function state(request: Request) {
@@ -616,6 +640,8 @@ export async function POST(request: Request) {
         location: item.location || "", meeting_url: item.meeting_url || "",
         status: "draft_plan", current_version: version,
       };
+      const conflicts = await findScheduleConflicts(user.id, confirmedSnapshot, id);
+      if (conflicts.length && !body.conflictsAcknowledged) return Response.json({ error: "发现时间冲突，请核对后明确确认", conflicts }, { status: 409 });
       // Generate first: an AI outage must leave the still-reviewable record untouched.
       const jdResult = jobDescription || jdDocumentId ? await analyzeJDInput(user.id, jobDescription, jdDocumentId || undefined, id) : null;
       const plan = await generatePlan(confirmedSnapshot as Row, user.id, jdResult?.analysis || null);
@@ -729,6 +755,9 @@ export async function POST(request: Request) {
       const storedPreview = parseSnapshot(previewRow?.payload);
       if (!storedPreview || Number(storedPreview.expiresAt || 0) < Date.now() || Number(storedPreview.baseVersion || 0) !== Number(owned?.current_version || 1)) {
         return Response.json({ error: "变更预览已失效，请重新生成并确认" }, { status: 400 });
+      }
+      if (Array.isArray(storedPreview.conflicts) && storedPreview.conflicts.length && !body.conflictsAcknowledged) {
+        return Response.json({ error: "预览中存在时间冲突，请人工确认后再应用", conflicts: storedPreview.conflicts }, { status: 409 });
       }
       const change = { ...owned, ...(storedPreview.change as Payload) };
       const missing = requiredFields(change);

@@ -47,6 +47,27 @@ test("analyzes an optional JD and maps explicit requirements into plan tasks",as
   assert.match(server,/CREATE TABLE IF NOT EXISTS job_descriptions/); assert.match(schema,/jobDescriptions/); assert.match(migration,/CREATE TABLE `job_descriptions`/);
 });
 
+test("shows a dedicated JD evidence review before the generated plan",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/"jd-review"/);
+  assert.match(client,/核对 JD 解析/);
+  assert.match(client,/AI 提取的要求与证据/);
+  assert.match(client,/查看 JD 解析与原文证据/);
+  assert.match(client,/解析结果的使用边界/);
+});
+
+test("detects schedule conflicts and requires impact acknowledgement",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  const api=await readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8");
+  assert.match(client,/发现时间冲突/);
+  assert.match(client,/变更影响摘要/);
+  assert.match(client,/待办截止时间重算/);
+  assert.match(client,/时间冲突必须人工确认/);
+  assert.match(api,/findScheduleConflicts/);
+  assert.match(api,/impactSummary/);
+  assert.match(api,/预览中存在时间冲突，请人工确认后再应用/);
+});
+
 test("binds every plan version to its JD snapshot and isolates upload purposes",async()=>{
   const [client,api,server,upload,schema,migration]=await Promise.all([
     readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
@@ -122,7 +143,7 @@ test("blocks incomplete records and preserves interview-local time zones",async(
   assert.match(client,/timeZoneOffset/);
   assert.match(client,/onInput=.*fromInputTime\(event\.currentTarget\.value, timezone\)/);
   assert.match(client,/面试时区/);
-  assert.match(client,/disabled=\{busy \|\| reviewMissing\.length > 0\}/);
+  assert.match(client,/disabled=\{busy \|\| reviewMissing\.length > 0 \|\| \(reviewConflicts\.length > 0 && !conflictsAcknowledged\)\}/);
   assert.match(api,/const missing = requiredFields\(item\)/);
   assert.match(api,/validTimeZone/);
   assert.match(api,/safeMeetingURL/);
