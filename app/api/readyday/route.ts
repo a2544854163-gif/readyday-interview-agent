@@ -588,6 +588,37 @@ export async function POST(request: Request) {
       return Response.json({ planReason: plan.reason, state: await state(request) });
     }
 
+    if (action === "updateJD") {
+      if (!owned || !["draft_plan", "planned"].includes(String(owned.status))) return Response.json({ error: "只有计划草稿或准备中的面试可以更新岗位 JD" }, { status: 400 });
+      const jobDescription = String(body.jobDescription || "").trim();
+      if (!jobDescription) return Response.json({ error: "请先粘贴岗位 JD" }, { status: 400 });
+      if (jobDescription.length > 12000) return Response.json({ error: "岗位 JD 最多支持 12000 个字符" }, { status: 400 });
+      const previousJD = await env.DB.prepare("SELECT raw_text FROM job_descriptions WHERE interview_id=?").bind(id).first<Row>();
+      if (String(previousJD?.raw_text || "").trim() === jobDescription) return Response.json({ error: "JD 内容没有变化，无需重复生成计划" }, { status: 400 });
+      const now = Date.now();
+      const newVersion = Number(owned.current_version || 1) + 1;
+      const jdResult = await analyzeJD(jobDescription);
+      const nextInterview = { ...owned, status: "draft_plan", current_version: newVersion, updated_at: now };
+      // Analyze and generate first so a provider failure never interrupts the active plan.
+      const plan = await generatePlan(nextInterview as Row, user.id, jdResult.analysis);
+      const tasks = Array.isArray(plan.tasks) ? plan.tasks : [];
+      if (!tasks.length) return Response.json({ error: "没有生成有效任务，当前计划未发生变化" }, { status: 503 });
+      await env.DB.batch([
+        env.DB.prepare("UPDATE interviews SET status='draft_plan',current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(newVersion, now, id, user.id),
+        env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, JSON.stringify(nextInterview), "jd_updated", now),
+        env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
+        env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, newVersion, "draft", now),
+        env.DB.prepare(`INSERT INTO job_descriptions (interview_id,raw_text,analysis,engine,created_at,updated_at)
+          VALUES (?,?,?,?,?,?) ON CONFLICT(interview_id) DO UPDATE SET raw_text=excluded.raw_text,analysis=excluded.analysis,engine=excluded.engine,updated_at=excluded.updated_at`)
+          .bind(id, jobDescription, JSON.stringify(jdResult.analysis), jdResult.engine, now, now),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+        ...tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)")
+          .bind(crypto.randomUUID(), id, newVersion, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(String(owned.starts_at), -(index + 1) * 60)), "pending", String(task.reason || ""), index)),
+      ]);
+      await audit(user.id, id, "jd_updated", { fromVersion: Number(owned.current_version || 1), toVersion: newVersion, jdEngine: jdResult.engine, taskCount: tasks.length });
+      return Response.json({ planReason: plan.reason, state: await state(request) });
+    }
+
     if (action === "updateTask") {
       if (owned?.status !== "draft_plan") return Response.json({ error: "只有计划草稿可以编辑任务" }, { status: 400 });
       const taskId = String(body.taskId || "");
@@ -762,6 +793,16 @@ export async function POST(request: Request) {
       const source = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).first<Row>();
       if (source?.r2_key) await env.UPLOADS.delete(String(source.r2_key));
       await env.DB.prepare("DELETE FROM source_documents WHERE id=? AND user_id=?").bind(sourceId, user.id).run();
+    } else if (action === "deleteInterview") {
+      if (!owned) return Response.json({ error: "面试记录不存在" }, { status: 404 });
+      const sources = await all("SELECT r2_key FROM source_documents WHERE interview_id=? AND user_id=?", id, user.id);
+      for (const source of sources) if (source.r2_key) await env.UPLOADS.delete(String(source.r2_key));
+      await env.DB.batch([
+        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
+        env.DB.prepare("DELETE FROM source_documents WHERE interview_id=? AND user_id=?").bind(id, user.id),
+        env.DB.prepare("DELETE FROM audit_logs WHERE interview_id=? AND user_id=?").bind(id, user.id),
+        env.DB.prepare("DELETE FROM interviews WHERE id=? AND user_id=?").bind(id, user.id),
+      ]);
     } else if (action === "discardInterview") {
       if (!owned || !["needs_review", "draft_plan"].includes(String(owned.status))) return Response.json({ error: "只有尚未启用的记录可以放弃" }, { status: 400 });
       const sources = await all("SELECT r2_key FROM source_documents WHERE interview_id=? AND user_id=?", id, user.id);

@@ -17,7 +17,7 @@ test("includes real input, editable tasks, reminders and versioned backend actio
     readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
-  for(const action of ["parse","confirm","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","discardInterview"])assert.match(api,new RegExp(action));
+  for(const action of ["parse","confirm","updateJD","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","deleteInterview","discardInterview"])assert.match(api,new RegExp(action));
   for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
   assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
@@ -38,6 +38,18 @@ test("analyzes an optional JD and maps explicit requirements into plan tasks",as
   assert.match(api,/至少生成一项针对 JD 要求的案例\/材料任务/); assert.match(api,/jdAnalyzed/); assert.match(api,/jobDescriptions:/);
   assert.match(api,/"job_descriptions"/); assert.match(api,/\["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"\]/);
   assert.match(server,/CREATE TABLE IF NOT EXISTS job_descriptions/); assert.match(schema,/jobDescriptions/); assert.match(migration,/CREATE TABLE `job_descriptions`/);
+});
+
+test("lets existing interviews update JD safely and delete the full record",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/补充 JD 并生成新版/); assert.match(client,/更新 JD 并生成新版/); assert.match(client,/删除整场面试/);
+  assert.match(client,/当前计划保留在历史中/); assert.match(client,/面试信息、JD、任务、提醒、历史版本和来源文件都会永久删除/);
+  assert.match(api,/action === "updateJD"/); assert.match(api,/status='draft_plan',current_version=\?/); assert.match(api,/"jd_updated"/);
+  assert.match(api,/UPDATE plan_versions SET status='history'/); assert.match(api,/UPDATE reminders SET status='cancelled'/);
+  assert.match(api,/action === "deleteInterview"/); assert.match(api,/"job_descriptions"/); assert.match(api,/DELETE FROM interviews WHERE id=\? AND user_id=\?/);
 });
 
 test("every product Button has an explicit action",async()=>{
