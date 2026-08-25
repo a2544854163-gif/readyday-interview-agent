@@ -52,6 +52,18 @@ test("lets existing interviews update JD safely and delete the full record",asyn
   assert.match(api,/action === "deleteInterview"/); assert.match(api,/"job_descriptions"/); assert.match(api,/DELETE FROM interviews WHERE id=\? AND user_id=\?/);
 });
 
+test("accepts JD screenshots, PDFs and text files for real AI parsing",async()=>{
+  const [client,api]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/const uploadJD = async/); assert.match(client,/选择 JD 截图、PDF 或 TXT/); assert.match(client,/无需手工转录/);
+  assert.match(client,/jobDescriptionDocumentId/); assert.match(client,/AI 解析并生成新版计划/);
+  assert.match(api,/readyday_job_description_file_analysis/); assert.match(api,/input_image/); assert.match(api,/input_file/);
+  assert.match(api,/先把截图或 PDF 中可辨认的岗位正文完整整理到 source_text/);
+  assert.match(api,/status='jd_parsed'/); assert.match(api,/JD 文件不存在或已失效/);
+});
+
 test("every product Button has an explicit action",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
   const buttons=[...client.matchAll(/<Button\b([^>]*)>/g)];

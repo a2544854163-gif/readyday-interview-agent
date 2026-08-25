@@ -102,6 +102,8 @@ export function ReadyDayApp() {
   const [phoneChallenge, setPhoneChallenge] = useState("");
   const [phoneMasked, setPhoneMasked] = useState("");
   const [jdDraft, setJdDraft] = useState("");
+  const [jdDocumentId, setJdDocumentId] = useState("");
+  const [jdUploaded, setJdUploaded] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const recognitionRef = useRef<any>(null);
   const headers = useMemo(() => ({ "content-type": "application/json", "x-readyday-session": sessionId }), [sessionId]);
@@ -208,6 +210,7 @@ export function ReadyDayApp() {
     setHistory((items) => [...items, view]);
     const storedJD = data?.jobDescriptions.find((entry) => entry.interview_id === item.id);
     setSelected(item.id); setDraft(item.status === "needs_review" ? { ...item, job_description: storedJD?.raw_text || "" } : null); setParseMeta(null); setChangePreview(null);
+    setJdDraft(item.status === "needs_review" ? String(storedJD?.raw_text || "") : ""); setJdDocumentId(""); setJdUploaded("");
     setNotes(String(data?.reflections.find((entry) => entry.interview_id === item.id)?.notes || ""));
     setMemoryChoices({ reminder_offset: true, route_buffer: true });
     const savedChannels = data?.reminders.filter((entry) => entry.interview_id === item.id).map((entry) => String(entry.channel)) || [];
@@ -238,6 +241,27 @@ export function ReadyDayApp() {
     } catch (reason: any) { setError(reason.message); notify(reason.message); } finally { setBusy(false); }
   };
   const removeUpload = async () => { if (!documentId) return; try { await deleteSourceById(documentId); setDocumentId(""); setUploaded(""); setSource(""); await load(); notify("已移除上传文件"); } catch (reason: any) { notify(String(reason.message || reason)); } };
+  const uploadJD = async (file?: File) => {
+    if (!file) return;
+    setBusy(true); setError(""); const form = new FormData(); form.append("file", file);
+    try {
+      const response = await fetch("/api/upload", { method: "POST", headers: { "x-readyday-session": sessionId }, body: form }); const json = await response.json();
+      if (!response.ok) throw new Error(json.error || "JD 上传失败");
+      const previousId = jdDocumentId;
+      if (previousId && previousId !== json.documentId) {
+        try { await deleteSourceById(previousId); }
+        catch (reason) { try { await deleteSourceById(json.documentId); } catch {} throw reason; }
+      }
+      setJdDocumentId(String(json.documentId)); setJdUploaded(`${json.filename} · ${(json.size / 1024 / 1024).toFixed(1)} MB`); setJdDraft(String(json.extractedText || ""));
+      notify("JD 文件已保存，确认后将由 AI 解析");
+    } catch (reason: any) { setError(String(reason.message || reason)); notify(String(reason.message || reason)); }
+    finally { setBusy(false); }
+  };
+  const removeJDUpload = async () => {
+    if (!jdDocumentId) return;
+    try { await deleteSourceById(jdDocumentId); setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); await load(); notify("已移除 JD 文件"); }
+    catch (reason: any) { notify(String(reason.message || reason)); }
+  };
   const useSample = async () => {
     if (documentId && !window.confirm("切换到测试文本会删除当前尚未解析的上传文件，是否继续？")) return;
     try { if (documentId) await deleteSourceById(documentId); setSource(sample); setDocumentId(""); setUploaded(""); notify("已填入测试文本"); }
@@ -245,7 +269,7 @@ export function ReadyDayApp() {
   };
   const parse = async () => {
     go("parsing");
-    try { const json = await act("parse", { sourceText: source, documentId: documentId || undefined }); setSelected(json.interviewId); setDraft({ ...json.state.interviews.find((item: Item) => item.id === json.interviewId) }); setParseMeta(json.parsed); setSource(""); setDocumentId(""); setUploaded(""); setNotes(""); setView("review"); }
+    try { const json = await act("parse", { sourceText: source, documentId: documentId || undefined }); setSelected(json.interviewId); setDraft({ ...json.state.interviews.find((item: Item) => item.id === json.interviewId) }); setParseMeta(json.parsed); setSource(""); setDocumentId(""); setUploaded(""); setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); setNotes(""); setView("review"); }
     catch { setView("error"); }
   };
   const retrySource = async (item: Item) => {
@@ -257,17 +281,18 @@ export function ReadyDayApp() {
     } catch (reason: any) { notify(String(reason.message || reason)); }
   };
   const startManual = async () => {
-    try { const json = await act("createManual", { sourceText: source, documentId: documentId || undefined }); setSelected(json.interviewId); setDraft({ ...json.state.interviews.find((item: Item) => item.id === json.interviewId) }); setParseMeta(json.parsed); setSource(""); setDocumentId(""); setUploaded(""); setNotes(""); setView("review"); } catch {}
+    try { const json = await act("createManual", { sourceText: source, documentId: documentId || undefined }); setSelected(json.interviewId); setDraft({ ...json.state.interviews.find((item: Item) => item.id === json.interviewId) }); setParseMeta(json.parsed); setSource(""); setDocumentId(""); setUploaded(""); setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); setNotes(""); setView("review"); } catch {}
   };
   const confirm = async () => {
     if (!reviewCandidate || reviewMissing.length) { notify(`还需确认：${reviewMissing.map((item) => fieldNames[item]).join("、")}`); return; }
-    try { const json = await act("confirm", { interviewId: reviewCandidate.id, interview: reviewCandidate }); notify(json.planReason || "准备计划已生成"); setView("plan"); } catch {}
+    try { const json = await act("confirm", { interviewId: reviewCandidate.id, interview: { ...reviewCandidate, job_description: jdDraft || reviewCandidate.job_description || "" }, jobDescriptionDocumentId: jdDocumentId || undefined }); setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); notify(json.planReason || "准备计划已生成"); setView("plan"); } catch {}
   };
   const discardActive = async () => {
     if (!active || !window.confirm("确定放弃这条尚未启用的记录吗？关联来源、计划草稿和操作记录会一并删除。")) return;
     try {
+      if (jdDocumentId) await deleteSourceById(jdDocumentId);
       await act("discardInterview", { interviewId: active.id });
-      setSelected(""); setDraft(null); setParseMeta(null); setEditingTask(null); setView("today"); setHistory([]);
+      setSelected(""); setDraft(null); setParseMeta(null); setEditingTask(null); setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); setView("today"); setHistory([]);
       notify("未启用的记录已放弃");
     } catch {}
   };
@@ -280,13 +305,14 @@ export function ReadyDayApp() {
     } catch {}
   };
   const saveJD = async () => {
-    if (!active || !jdDraft.trim()) { notify("请先粘贴岗位 JD"); return; }
+    if (!active || (!jdDraft.trim() && !jdDocumentId)) { notify("请粘贴岗位 JD 或上传截图、PDF、TXT"); return; }
     if (!window.confirm("保存后会依据新 JD 生成一个新的计划草稿。当前计划保留在历史中，已启用的提醒会暂停，待你核对并重新启用新计划。是否继续？")) return;
     try {
-      const json = await act("updateJD", { interviewId: active.id, jobDescription: jdDraft });
-      setHistory(["detail"]); setView("plan"); notify(json.planReason || "JD 已分析，新计划草稿已生成");
+      const json = await act("updateJD", { interviewId: active.id, jobDescription: jdDraft, jobDescriptionDocumentId: jdDocumentId || undefined });
+      setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); setHistory(["detail"]); setView("plan"); notify(json.planReason || "JD 已分析，新计划草稿已生成");
     } catch {}
   };
+  const cancelJDEditor = async () => { if (jdDocumentId) { try { await deleteSourceById(jdDocumentId); } catch {} } setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); back(); };
   const saveTask = async () => { if (!editingTask || !active) return; try { await act("updateTask", { interviewId: active.id, taskId: editingTask.id, title: editingTask.title, dueAt: editingTask.due_at, reason: editingTask.reason }); setEditingTask(null); notify("任务已保存"); } catch {} };
   const addTask = async () => { if (!active) return; try { await act("createTask", { interviewId: active.id, title: "新增准备任务", dueAt: new Date(new Date(active.starts_at).getTime() - 3600000).toISOString(), reason: "用户添加" }); notify("已新增任务"); } catch {} };
   const toggleTask = async (interviewId: string, task: Item) => {
@@ -375,7 +401,7 @@ export function ReadyDayApp() {
     {view === "review" && active && reviewCandidate && <><Header title="核对面试信息" back={back} step="2 / 4" /><div className="row"><Pill tone={reviewMissing.length ? "amber" : "green"}>{reviewMissing.length ? `还需确认 ${reviewMissing.length} 项` : "必填信息已完整"}</Pill><small>{data?.system.model}</small></div>{reviewMissing.length > 0 && <Card tone="amber"><b>不能生成计划</b><p>请补充：{reviewMissing.map((item) => fieldNames[item]).join("、")}</p></Card>}
       <Field label="公司" value={reviewCandidate.company} onChange={(value) => setDraft({ ...reviewCandidate, company: value })} confidence={reviewMeta?.confidence?.company} evidence={reviewMeta?.evidence?.company} warn={reviewMissing.includes("company")} /><Field label="岗位" value={reviewCandidate.role} onChange={(value) => setDraft({ ...reviewCandidate, role: value })} confidence={reviewMeta?.confidence?.role} evidence={reviewMeta?.evidence?.role} warn={reviewMissing.includes("role")} /><SelectField label="面试时区" value={reviewCandidate.timezone || defaultTimeZone} onChange={(value) => setDraft(withTimeZone(reviewCandidate, value))} options={timeZoneOptions(reviewCandidate.timezone)} warn={reviewMissing.includes("timezone")} /><DateField label="开始时间" value={reviewCandidate.starts_at} timezone={reviewCandidate.timezone} onChange={(value) => setDraft({ ...reviewCandidate, starts_at: value, ends_at: isoAtClient(value, 60), arrival_at: isoAtClient(value, reviewCandidate.mode === "offline" ? -30 : -10) })} evidence={reviewMeta?.evidence?.starts_at} warn={reviewMissing.includes("starts_at")} />
       <SelectField label="面试方式" value={reviewCandidate.mode} onChange={(value) => setDraft({ ...reviewCandidate, mode: value, location: value === "online" ? "" : reviewCandidate.location, meeting_url: value === "offline" ? "" : reviewCandidate.meeting_url, arrival_at: reviewCandidate.starts_at ? new Date(new Date(reviewCandidate.starts_at).getTime() - (value === "offline" ? 30 : 10) * 60000).toISOString() : "" })} options={[{ value: "online", label: "线上" }, { value: "offline", label: "线下" }, { value: "unknown", label: "待确认" }]} evidence={reviewMeta?.evidence?.mode} warn={reviewMissing.includes("mode")} /><Field label={reviewCandidate.mode === "online" ? "会议链接" : reviewCandidate.mode === "offline" ? "面试地点" : "地点或会议链接"} value={reviewCandidate.mode === "online" ? reviewCandidate.meeting_url : reviewCandidate.location} onChange={(value) => setDraft({ ...reviewCandidate, [reviewCandidate.mode === "online" ? "meeting_url" : "location"]: value })} confidence={reviewMeta?.confidence?.location_or_link} evidence={reviewMeta?.evidence?.location_or_link} warn={reviewMissing.includes(reviewCandidate.mode === "online" ? "meeting_url" : "location")} />
-      <SectionTitle>岗位 JD（可选）</SectionTitle><p className="muted">粘贴职责与任职要求后，AI 会先提取原文中的明确要求，再把它们映射为案例、材料和表达任务；不填则生成通用准备计划。</p><textarea className="large-input" rows={7} maxLength={12000} value={reviewCandidate.job_description || ""} onChange={(event) => setDraft({ ...reviewCandidate, job_description: event.target.value })} placeholder="粘贴岗位职责、任职要求、加分项…" /><small className="muted">{String(reviewCandidate.job_description || "").length} / 12000</small>
+      <SectionTitle>岗位 JD（可选）</SectionTitle><p className="muted">上传 JD 截图、PDF、TXT 或粘贴正文。AI 会读取原文件、提取带证据的要求，再生成案例、材料和表达任务。</p><label className="upload-box compact"><input type="file" accept="image/jpeg,image/png,image/webp,.pdf,.txt" onChange={(event) => uploadJD(event.target.files?.[0])} /><span className="upload-icon">↑</span><b>{jdUploaded || "选择 JD 截图、PDF 或 TXT"}</b><small>最多 12 MB · 由 AI 解析</small></label>{jdDocumentId && <div className="split-actions"><Button kind="secondary" onClick={() => openSource(jdDocumentId)}>预览 JD 文件</Button><Button kind="danger" onClick={removeJDUpload}>移除文件</Button></div>}<label className="field-label">或粘贴岗位正文<textarea rows={7} maxLength={12000} value={jdDraft} onChange={(event) => setJdDraft(event.target.value)} placeholder="粘贴岗位职责、任职要求、加分项…" /></label><small className="muted">{jdDraft.length} / 12000</small>
       <SectionTitle>原始来源</SectionTitle>{activeSources.map((item) => <Card key={item.id} tone="blue"><b>{item.filename}</b>{item.content_type === "text/plain" && <pre className="source-copy">{item.source_text}</pre>}{item.has_file === 1 && <Button kind="secondary" onClick={() => openSource(item.id)}>打开原文件对照</Button>}</Card>)}{reviewMissing.length > 0 && <ActionHint>补全上方高亮字段后，才会生成准备计划。</ActionHint>}<div className="bottom-actions"><Button onClick={confirm} disabled={busy || reviewMissing.length > 0} disabledReason={reviewMissing.length ? `请补全：${reviewMissing.map((item) => fieldNames[item]).join("、")}` : "正在生成计划"}>{reviewMissing.length ? `还需确认 ${reviewMissing.length} 项` : busy ? "正在生成计划…" : "确认并生成动态计划"}</Button><Button kind="danger" onClick={discardActive}>放弃这条记录</Button></div></>}
 
     {view === "plan" && active && <><Header title="准备计划" back={back} step="3 / 4" /><div className="row"><Pill tone="violet">AI 动态计划 · V{active.current_version}</Pill><small>基于 {fmt(active.starts_at, active.timezone)} · {timeZoneLabel(active.timezone)}</small></div><ActionHint>当前是计划草稿：任务可编辑，但任务勾选会在计划启用后开放。</ActionHint>{activeJD ? <Card tone="blue"><div className="row"><b>JD 匹配依据</b><Pill tone="blue">{activeJD.engine === "local-structured" ? "本地结构化" : "模型分析"}</Pill></div><p>{activeJD.analysis?.summary}</p><div className="tag-row">{(activeJD.analysis?.keywords || []).slice(0, 8).map((keyword: string) => <Pill key={keyword} tone="gray">{keyword}</Pill>)}</div>{(activeJD.analysis?.requirements || []).slice(0, 4).map((requirement: Item, index: number) => <div className="jd-requirement" key={`${requirement.requirement}-${index}`}><b>{requirement.requirement}</b><small>原文：{requirement.evidence}</small></div>)}<small>针对性任务必须对应明确 JD 原文；启用前仍可人工编辑。</small><Button kind="secondary" onClick={() => { setJdDraft(String(activeJD.raw_text || "")); go("jd"); }}>更新 JD 并生成新版</Button></Card> : <Card tone="blue"><b>还没有岗位 JD</b><p>可以现在补充，ReadyDay 会保留当前版本并生成一份有岗位依据的新计划。</p><Button kind="secondary" onClick={() => { setJdDraft(""); go("jd"); }}>补充岗位 JD</Button></Card>}{!tasks.length && <Card tone="amber"><b>计划还没有任务</b><p>请添加至少一项准备任务，才能启用计划与提醒。</p></Card>}{tasks.map((task) => editingTask?.id === task.id ? <TaskEditor key={task.id} task={editingTask} timezone={active.timezone} setTask={setEditingTask} onSave={saveTask} onDelete={async () => { if (!window.confirm("确定删除这项任务吗？")) return; try { await act("deleteTask", { interviewId: active.id, taskId: task.id }); setEditingTask(null); } catch {} }} /> : <Task key={task.id} task={task} timezone={active.timezone} onEdit={editingPlan ? () => setEditingTask({ ...task }) : undefined} />)}{editingPlan && <Button kind="secondary" onClick={addTask}>＋ 添加任务</Button>}<Card tone="violet"><b>计划依据</b><p>截止时间基于已确认的面试时间、方式、{activeJD ? "岗位 JD 显式要求和" : ""}你主动保存的偏好生成。改期会复用 JD 分析并创建新版本，不覆盖旧计划。</p></Card><div className="bottom-actions"><Button onClick={() => go("actions")} disabled={!tasks.length || busy} disabledReason={!tasks.length ? "请至少保留一项准备任务" : "正在处理上一项操作"}>{busy ? "处理中…" : tasks.length ? "启用这份计划" : "至少保留 1 项任务"}</Button><Button kind="ghost" onClick={() => { setEditingPlan((value) => !value); setEditingTask(null); }}>{editingPlan ? "完成编辑" : "编辑任务"}</Button><Button kind="danger" onClick={deleteInterview}>删除整场面试</Button></div></>}
@@ -398,7 +424,7 @@ export function ReadyDayApp() {
       <Bottom active="interviews" nav={nav} />
     </>}
 
-    {view === "jd" && active && <><Header title={activeJD ? "更新岗位 JD" : "补充岗位 JD"} back={back} /><p className="muted">ReadyDay 只提取 JD 原文中明确出现的要求。保存后会创建新的信息与计划版本，不覆盖旧任务。</p><textarea className="large-input" rows={12} maxLength={12000} value={jdDraft} onChange={(event) => setJdDraft(event.target.value)} placeholder="粘贴岗位职责、任职要求、加分项…" /><small className="muted">{jdDraft.length} / 12000</small><Card tone="amber"><b>保存后的影响</b><p>当前计划会进入历史；新任务会先作为草稿展示。若此前已启用提醒，需要核对新计划后重新启用。</p></Card><div className="bottom-actions"><Button onClick={saveJD} disabled={busy || !jdDraft.trim()} disabledReason={!jdDraft.trim() ? "请先粘贴岗位 JD" : "正在分析并生成新计划"}>{busy ? "正在分析 JD…" : "分析 JD 并生成新版计划"}</Button><Button kind="ghost" onClick={back}>取消</Button></div></>}
+    {view === "jd" && active && <><Header title={activeJD ? "更新岗位 JD" : "补充岗位 JD"} back={cancelJDEditor} /><p className="muted">上传截图、PDF、TXT，或直接粘贴正文。百炼会先读取文件，再提取 JD 原文中明确出现的要求。</p><label className="upload-box compact"><input type="file" accept="image/jpeg,image/png,image/webp,.pdf,.txt" onChange={(event) => uploadJD(event.target.files?.[0])} /><span className="upload-icon">AI</span><b>{jdUploaded || "选择 JD 截图、PDF 或 TXT"}</b><small>最多 12 MB · 无需手工转录</small></label>{jdDocumentId && <div className="split-actions"><Button kind="secondary" onClick={() => openSource(jdDocumentId)}>预览 JD 文件</Button><Button kind="danger" onClick={removeJDUpload}>移除文件</Button></div>}<label className="field-label">或粘贴岗位正文<textarea rows={10} maxLength={12000} value={jdDraft} onChange={(event) => setJdDraft(event.target.value)} placeholder="粘贴岗位职责、任职要求、加分项…" /></label><small className="muted">{jdDraft.length} / 12000</small><Card tone="amber"><b>保存后的影响</b><p>AI 会先展示带原文证据的 JD 分析；当前计划进入历史，新任务作为草稿展示。若此前已启用提醒，需要核对后重新启用。</p></Card><div className="bottom-actions"><Button onClick={saveJD} disabled={busy || (!jdDraft.trim() && !jdDocumentId)} disabledReason={!jdDraft.trim() && !jdDocumentId ? "请粘贴岗位 JD 或上传文件" : "正在解析并生成新计划"}>{busy ? "正在解析 JD…" : "AI 解析并生成新版计划"}</Button><Button kind="ghost" onClick={cancelJDEditor}>取消</Button></div></>}
 
     {view === "day" && active && <><Header title="面试日" back={back} /><div className="day-hero"><small>距离{active.mode === "online" ? "提前入会" : "建议到达"}</small><strong>{countdown}</strong><p>{active.mode === "online" ? `建议提前 10 分钟进入会议 · ${timeZoneLabel(active.timezone)}` : `建议在 ${fmt(active.arrival_at, active.timezone)} 前到达 · ${timeZoneLabel(active.timezone)}`}</p><Button kind="secondary" onClick={openDestination}>{active.mode === "online" ? "打开会议" : "打开地图"}</Button></div><SectionTitle>现在要做</SectionTitle><Card tone="green"><b>{active.mode === "online" ? "最后检查设备" : "最后检查材料"}</b><p>{active.mode === "online" ? "摄像头 · 麦克风 · 网络" : "身份证 · 作品集 · 笔记本"}</p><Button onClick={async () => { try { await act("setDayCheck", { interviewId: active.id, completed: !checkDone }); notify(checkDone ? "已取消完成" : "检查已完成"); } catch {} }}>{checkDone ? "✓ 已完成检查" : "完成检查"}</Button></Card><SectionTitle>关键入口</SectionTitle><Card onClick={openDestination}><b>{active.mode === "online" ? "会议链接" : "面试地址"}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p></Card><Button kind="secondary" onClick={async () => { try { await act("completeInterview", { interviewId: active.id }); setHistory(["detail"]); setView("reflection"); } catch {} }}>面试结束，标记完成</Button></>}
 
