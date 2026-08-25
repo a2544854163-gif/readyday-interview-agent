@@ -7,6 +7,7 @@ export type ReadyDayUser = { id: string; email: string; name: string; phoneLast4
 const schema = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interviews (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, company TEXT NOT NULL, role TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, arrival_at TEXT, timezone TEXT NOT NULL, mode TEXT NOT NULL, location TEXT, meeting_url TEXT, status TEXT NOT NULL, current_version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_descriptions (interview_id TEXT PRIMARY KEY, raw_text TEXT NOT NULL, analysis TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interview_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, version INTEGER NOT NULL, snapshot TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS source_documents (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, interview_id TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, r2_key TEXT, source_text TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS plan_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, interview_version INTEGER NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)`,

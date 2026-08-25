@@ -24,6 +24,22 @@ test("includes real input, editable tasks, reminders and versioned backend actio
   assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
 });
 
+test("analyzes an optional JD and maps explicit requirements into plan tasks",async()=>{
+  const [client,api,server,schema,migration]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+    readFile(new URL("../drizzle/0004_black_amphibian.sql",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/岗位 JD（可选）/); assert.match(client,/maxLength=\{12000\}/); assert.match(client,/JD 匹配依据/);
+  assert.match(api,/readyday_job_description_analysis/); assert.match(api,/只提取原文明确写出的职责/); assert.match(api,/job_description_analysis/);
+  assert.match(api,/normalizedSource\.includes\(evidence\)/); assert.match(api,/guaranteedJDTasks/);
+  assert.match(api,/至少生成一项针对 JD 要求的案例\/材料任务/); assert.match(api,/jdAnalyzed/); assert.match(api,/jobDescriptions:/);
+  assert.match(api,/"job_descriptions"/); assert.match(api,/\["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"\]/);
+  assert.match(server,/CREATE TABLE IF NOT EXISTS job_descriptions/); assert.match(schema,/jobDescriptions/); assert.match(migration,/CREATE TABLE `job_descriptions`/);
+});
+
 test("every product Button has an explicit action",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
   const buttons=[...client.matchAll(/<Button\b([^>]*)>/g)];
