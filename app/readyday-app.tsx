@@ -298,7 +298,7 @@ export function ReadyDayApp() {
   }, [active, now]);
 
   if (!data && !error) return <main className="loading-stage"><div className="loading-orbit">AI</div><p>正在恢复你的面试进度…</p></main>;
-  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 可恢复闭环</b><span>{data ? "刷新、改期和历史版本均可恢复" : "登录后跨设备恢复个人进度"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={() => data ? setEntered(true) : window.location.assign("/signin-with-chatgpt?return_to=/")}>{data ? "进入 ReadyDay" : "使用 ChatGPT 登录"}</Button><p className="landing-account-note">使用 ChatGPT 账号登录；面试记录按账号隔离保存。</p></section></main>;
+  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 当前设备可恢复</b><span>{data ? "刷新、改期和历史版本均可恢复" : "首次使用会创建独立体验空间"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={async () => { if (!data) { try { await load(); } catch { return; } } setEntered(true); }}>直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；未绑定账号时，体验数据仅能在当前浏览器恢复。</p></section></main>;
 
   const hasInterviews = Boolean(data?.interviews.length);
   const changeMissing = missingFields(change);

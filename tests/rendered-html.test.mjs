@@ -225,3 +225,11 @@ test("keeps cover copy readable across dark and light surfaces",async()=>{
   assert.match(css,/\.landing-points \.rd-card\{[^}]*color:var\(--ink\)/);
   assert.match(css,/\.landing-points b\{color:var\(--green-dark\)/);
 });
+
+test("allows guests to enter without ChatGPT authentication",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/直接进入 ReadyDay/);
+  assert.match(client,/无需登录；未绑定账号时，体验数据仅能在当前浏览器恢复/);
+  assert.doesNotMatch(client,/signin-with-chatgpt/);
+  assert.doesNotMatch(client,/使用 ChatGPT 登录/);
+});
