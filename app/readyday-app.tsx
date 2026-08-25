@@ -156,8 +156,13 @@ export function ReadyDayApp() {
     setSessionId(sid); load(sid).catch((reason) => setError(String(reason.message || reason)));
   }, []);
   useEffect(() => {
-    const timer = window.setInterval(() => { setNow(Date.now()); if (entered && sessionId) load(sessionId).catch(() => {}); }, 60000);
-    return () => window.clearInterval(timer);
+    const clockTimer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(clockTimer);
+  }, []);
+  useEffect(() => {
+    if (!entered || !sessionId) return;
+    const syncTimer = window.setInterval(() => load(sessionId).catch(() => {}), 60000);
+    return () => window.clearInterval(syncTimer);
   }, [entered, sessionId]);
   useEffect(() => {
     if (!data || typeof Notification === "undefined" || Notification.permission !== "granted") return;

@@ -72,6 +72,14 @@ test("normalizes long JD analyses instead of rejecting more than ten findings",a
   assert.match(api,/按与面试准备的相关性排序/);
 });
 
+test("updates the interview-day countdown every second without polling the backend every second",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/);
+  assert.match(client,/setInterval\(\(\) => load\(sessionId\)\.catch\(\(\) => \{\}\), 60000\)/);
+  assert.doesNotMatch(client,/setInterval\([^;]*load\(sessionId\)[^;]*1000\)/);
+  assert.match(client,/seconds % 60/);
+});
+
 test("every product Button has an explicit action",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
   const buttons=[...client.matchAll(/<Button\b([^>]*)>/g)];
