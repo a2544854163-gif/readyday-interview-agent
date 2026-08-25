@@ -246,7 +246,7 @@ function fallbackPlan(interview: Row) {
 async function generatePlan(interview: Row, userId: string) {
   const memories = await all("SELECT type,value FROM memories WHERE user_id=? AND enabled=1", userId);
   const ai = await modelJSON({
-    instructions: "你是面试准备计划 Agent。根据已确认信息和用户明确保存的偏好生成 3-6 个可执行任务，时间必须相对于面试时间倒排，不能使用模板中的固定日期。任务覆盖公司/岗位研究、材料、方式相关检查和准时到场。due_at 必须是 ISO 时间。title 不得包含具体日期或时钟时间，时间只放在 due_at 中，避免时区重复表达。不得把偏好之外的内容当作长期记忆。",
+    instructions: "你是面试准备计划 Agent。根据已确认信息和用户明确保存的偏好生成 3-6 个可执行任务。任务覆盖公司/岗位研究、材料、方式相关检查和准时到场。due_at 必须是 ISO 时间，但服务端会按任务类别再次校正。title 和 reason 都不得包含具体日期或时钟时间，时间只放在 due_at 中，避免文案与真实截止时间冲突。不得把偏好之外的内容当作长期记忆。",
     content: [{ type: "input_text", text: JSON.stringify({ interview, confirmed_preferences: memories }) }],
     schemaName: "readyday_preparation_plan",
     schema: planSchema,
@@ -256,19 +256,46 @@ async function generatePlan(interview: Row, userId: string) {
   const now = Date.now();
   const sourceTasks = Array.isArray(plan.tasks) ? plan.tasks : [];
   const seen = new Set<string>();
+
+  const deterministicDue = (lineage: string, title: string, index: number) => {
+    const identity = `${lineage} ${title}`.toLowerCase();
+    const arrival = new Date(String(interview.arrival_at || "")).getTime();
+    if (/arrival|arrive|check.?in|到达|签到|出发/.test(identity)) {
+      return Number.isFinite(arrival) && arrival < start ? arrival : start - 30 * 60000;
+    }
+    if (/device|camera|microphone|network|设备|摄像|麦克风|网络/.test(identity)) return start - 3 * 60 * 60000;
+    if (/route|traffic|commute|路线|交通|通勤/.test(identity)) return start - 3 * 60 * 60000;
+    if (/material|portfolio|resume|document|作品集|简历|材料|证件/.test(identity)) return start - 24 * 60 * 60000;
+    if (/research|company|role|岗位|公司|调研|研究/.test(identity)) return start - 48 * 60 * 60000;
+    if (interview.mode === "online" && /join|meeting|会议|入会|会议链接/.test(identity)) return start - 10 * 60000;
+    const parsedDue = new Date(String(sourceTasks[index]?.due_at || "")).getTime();
+    return Number.isFinite(parsedDue) && parsedDue < start ? parsedDue : start - Math.max(60, (sourceTasks.length - index) * 180) * 60000;
+  };
+
+  const safeReason = (reason: unknown, lineage: string, title: string) => {
+    const value = String(reason || "").trim();
+    const containsClockOrDate = /(?:\b\d{1,2}:\d{2}\b|\b\d{4}[-/.年]\d{1,2}|\b\d{1,2}[月/.-]\d{1,2})/.test(value);
+    if (!containsClockOrDate) return value;
+    const identity = `${lineage} ${title}`.toLowerCase();
+    if (/arrival|arrive|check.?in|到达|签到|出发/.test(identity)) return "为签到、安检和突发情况预留缓冲";
+    if (/route|traffic|commute|路线|交通|通勤/.test(identity)) return "提前确认路线与备用交通方案，降低迟到风险";
+    if (/material|portfolio|resume|document|作品集|简历|材料|证件/.test(identity)) return "确保面试所需材料完整且版本正确";
+    if (/research|company|role|岗位|公司|调研|研究/.test(identity)) return "形成针对岗位的自我介绍、案例表达与提问";
+    return "按已确认的面试信息完成本项准备";
+  };
+
   const tasks = sourceTasks.slice(0, 8).map((task: Payload, index: number) => {
     const rawLineage = String(task.lineage_key || `task-${index}`).trim() || `task-${index}`;
     const lineage = seen.has(rawLineage) ? `${rawLineage}-${index}` : rawLineage;
     seen.add(lineage);
-    const parsedDue = new Date(String(task.due_at || "")).getTime();
-    const fallbackDue = start - Math.max(10, (sourceTasks.length - index) * 60) * 60000;
-    let due = Number.isFinite(parsedDue) && parsedDue < start ? parsedDue : fallbackDue;
+    const title = String(task.title || "").trim();
+    let due = deterministicDue(lineage, title, index);
     if (start > now + 20 * 60000 && due < now) due = Math.min(start - 10 * 60000, now + 5 * 60000);
     return {
       lineage_key: lineage,
-      title: String(task.title || "").trim(),
+      title,
       due_at: new Date(due).toISOString(),
-      reason: String(task.reason || "").trim(),
+      reason: safeReason(task.reason, lineage, title),
     };
   }).filter((task: Payload) => task.title && task.reason);
   const normalized = tasks.length >= 3 ? tasks : fallbackPlan(interview).tasks;

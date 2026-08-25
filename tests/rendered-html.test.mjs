@@ -37,7 +37,7 @@ test("blocks incomplete records and preserves interview-local time zones",async(
     readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
   ]);
   assert.match(client,/timeZoneOffset/);
-  assert.match(client,/fromInputTime\(event\.target\.value, timezone\)/);
+  assert.match(client,/onInput=.*fromInputTime\(event\.currentTarget\.value, timezone\)/);
   assert.match(client,/面试时区/);
   assert.match(client,/disabled=\{busy \|\| reviewMissing\.length > 0\}/);
   assert.match(api,/const missing = requiredFields\(item\)/);
@@ -193,4 +193,35 @@ test("normalizes terminal navigation and disambiguates record lists",async()=>{
   assert.match(client,/restoreVersion[\s\S]*?setHistory\(\["interviews"\]\); setView\("plan"\)/);
   assert.match(client,/interview\?\.role \|\| "待确认岗位"/);
   assert.match(client,/interview \? `\$\{interview\.company/);
+});
+
+test("explains unavailable actions and never renders inert task buttons",async()=>{
+  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  assert.match(client,/disabledReason/);
+  assert.match(client,/修改任一信息后，才会生成新的任务和提醒预览/);
+  assert.match(client,/当前是计划草稿：任务可编辑，但任务勾选会在计划启用后开放/);
+  assert.match(client,/onClick \? <button className=\{`check/);
+  assert.doesNotMatch(client,/disabled=\{!onClick\}/);
+  assert.match(client,/aria-label=\{task\.status === "completed"/);
+});
+
+test("keeps the bottom navigation outside the independent scroll region",async()=>{
+  const [client,css]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/globals.css",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/className="app-phone"><div className="app-scroll"/);
+  assert.match(client,/<\/div>\{bottomActive && <Bottom active=\{bottomActive\}/);
+  assert.match(css,/\.app-phone\{[^}]*overflow:hidden[^}]*display:flex[^}]*flex-direction:column/);
+  assert.match(css,/\.app-scroll\{[^}]*overflow-y:auto/);
+  assert.match(css,/\.rd-bottom\{position:relative/);
+  assert.doesNotMatch(css,/\.rd-bottom\{position:absolute/);
+});
+
+test("keeps cover copy readable across dark and light surfaces",async()=>{
+  const css=await readFile(new URL("../app/globals.css",import.meta.url),"utf8");
+  assert.match(css,/\.landing\{[^}]*background:#10231a[^}]*color:white/);
+  assert.match(css,/\.landing h1\{color:#fff/);
+  assert.match(css,/\.landing-points \.rd-card\{[^}]*color:var\(--ink\)/);
+  assert.match(css,/\.landing-points b\{color:var\(--green-dark\)/);
 });
