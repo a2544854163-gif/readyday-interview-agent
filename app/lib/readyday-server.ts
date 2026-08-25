@@ -1,7 +1,8 @@
 import { env } from "cloudflare:workers";
+import { phoneSessionUser } from "./phone-auth";
 
 export type Row = Record<string, string | number | null>;
-export type ReadyDayUser = { id: string; email: string; name: string };
+export type ReadyDayUser = { id: string; email: string; name: string; phoneLast4?: string };
 
 const schema = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -14,21 +15,25 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, type TEXT NOT NULL, value TEXT NOT NULL, enabled INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS reflections (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, notes TEXT NOT NULL, summary TEXT NOT NULL, actions TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, interview_id TEXT, action TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS phone_identities (user_id TEXT PRIMARY KEY, phone_hash TEXT NOT NULL UNIQUE, phone_last4 TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS phone_challenges (id TEXT PRIMARY KEY, phone_hash TEXT NOT NULL, code_hash TEXT NOT NULL, source_user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL, sent_at INTEGER NOT NULL, consumed_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_interviews_user_status ON interviews(user_id,status)`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_interview_order ON tasks(interview_id,order_index)`,
   `CREATE INDEX IF NOT EXISTS idx_reminders_interview ON reminders(interview_id)`,
   `CREATE INDEX IF NOT EXISTS idx_sources_user_created ON source_documents(user_id,created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_phone_challenges_hash_sent ON phone_challenges(phone_hash,sent_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)`,
 ];
 
 export async function ensureSchema() {
   await env.DB.batch(schema.map((sql) => env.DB.prepare(sql)));
 }
 
-export function currentUser(request: Request): ReadyDayUser {
+export async function currentUser(request: Request): Promise<ReadyDayUser> {
+  const phoneUser = await phoneSessionUser(request);
+  if (phoneUser) return phoneUser;
   const platformId = request.headers.get("oai-authenticated-user-id");
-  const hostname = new URL(request.url).hostname;
-  const localPreview = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
-  if (!platformId && !localPreview) throw new Error("请先登录 ChatGPT 后继续使用 ReadyDay");
   const session = (request.headers.get("x-readyday-session") || "shared-demo")
     .toLowerCase()
     .replace(/[^a-z0-9-]/g, "")
@@ -47,7 +52,7 @@ export function currentUser(request: Request): ReadyDayUser {
 
 export async function ensureUser(request: Request) {
   await ensureSchema();
-  const user = currentUser(request);
+  const user = await currentUser(request);
   await env.DB.prepare("INSERT OR IGNORE INTO users VALUES (?,?,?,?)")
     .bind(user.id, user.email, user.name, Date.now())
     .run();

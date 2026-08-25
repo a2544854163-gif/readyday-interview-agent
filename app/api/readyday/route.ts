@@ -9,6 +9,7 @@ import {
   Row,
   toBase64,
 } from "../../lib/readyday-server";
+import { phoneAuthStatus } from "../../lib/phone-auth";
 
 type Payload = Record<string, any>;
 type ParsedInterview = {
@@ -342,6 +343,7 @@ async function buildChangePreview(owned: Row, changeInput: Payload, userId: stri
 
 async function state(request: Request) {
   const user = await ensureUser(request);
+  const phoneIdentity = await env.DB.prepare("SELECT phone_last4 FROM phone_identities WHERE user_id=?").bind(user.id).first<Row>();
   const interviews = await all("SELECT * FROM interviews WHERE user_id=? ORDER BY updated_at DESC", user.id);
   const ids = interviews.map((item) => String(item.id));
   const marks = ids.map(() => "?").join(",") || "''";
@@ -370,7 +372,7 @@ async function state(request: Request) {
     dayChecks[interviewId] = Boolean(parseSnapshot(row.payload)?.completed);
   }
   return {
-    user,
+    user: { ...user, phoneBound: Boolean(phoneIdentity), phoneLast4: String(phoneIdentity?.phone_last4 || user.phoneLast4 || "") },
     interviews,
     tasks: await all("SELECT tasks.* FROM tasks JOIN interviews ON interviews.id=tasks.interview_id WHERE interviews.user_id=? AND tasks.plan_version=interviews.current_version ORDER BY tasks.due_at,tasks.order_index", user.id),
     taskVersions: ids.length ? await all(`SELECT tasks.* FROM tasks WHERE interview_id IN (${marks}) ORDER BY interview_id,plan_version,order_index`, ...ids) : [],
@@ -386,7 +388,7 @@ async function state(request: Request) {
     planVersions,
     reviewSnapshots,
     dayChecks,
-    system: aiStatus(),
+    system: { ...aiStatus(), smsConfigured: phoneAuthStatus().configured },
   };
 }
 

@@ -227,9 +227,37 @@ test("keeps cover copy readable across dark and light surfaces",async()=>{
 });
 
 test("allows guests to enter without ChatGPT authentication",async()=>{
-  const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
+  const [client,server]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+  ]);
   assert.match(client,/直接进入 ReadyDay/);
-  assert.match(client,/无需登录；未绑定账号时，体验数据仅能在当前浏览器恢复/);
+  assert.match(client,/无需登录；绑定手机号后可在其他设备恢复数据/);
   assert.doesNotMatch(client,/signin-with-chatgpt/);
   assert.doesNotMatch(client,/使用 ChatGPT 登录/);
+  assert.doesNotMatch(server,/请先登录 ChatGPT/);
+  assert.match(server,/platformId \|\| `readyday-\$\{session/);
+});
+
+test("binds phone accounts with expiring OTPs, hashed sessions and guest-data migration",async()=>{
+  const [client,auth,phoneApi,server,schema]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/phone-auth.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/phone-auth/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/绑定或恢复手机号/);
+  assert.match(client,/验证并合并当前数据/);
+  assert.match(auth,/HMAC/);
+  assert.match(auth,/HttpOnly; Secure; SameSite=Lax/);
+  assert.match(phoneApi,/now \+ 5 \* 60_000/);
+  assert.match(phoneApi,/attempts\) >= 5/);
+  assert.match(phoneApi,/UPDATE interviews SET user_id=\?/);
+  assert.match(phoneApi,/UPDATE source_documents SET user_id=\?/);
+  assert.match(phoneApi,/UPDATE memories SET user_id=\?/);
+  assert.match(server,/phoneSessionUser/);
+  assert.match(schema,/phoneIdentities/);
+  assert.match(schema,/authSessions/);
+  assert.doesNotMatch(phoneApi,/123456/);
 });

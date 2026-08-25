@@ -7,9 +7,9 @@ type AppState = {
   user: Item; interviews: Item[]; tasks: Item[]; reminders: Item[]; memories: Item[]; reflections: Item[]; sources: Item[]; auditLogs: Item[];
   interviewVersions: Item[]; planVersions: Item[]; taskVersions: Item[]; reviewSnapshots: Array<{ interview_id: string; snapshot: Item }>;
   dayChecks: Record<string, boolean>;
-  system: { aiConfigured: boolean; provider: string; model: string | null };
+  system: { aiConfigured: boolean; provider: string; model: string | null; smsConfigured: boolean };
 };
-type View = "today" | "interviews" | "import" | "parsing" | "review" | "plan" | "actions" | "detail" | "day" | "change" | "impact" | "reflection" | "memory" | "reminders" | "privacy" | "sources" | "history" | "error";
+type View = "today" | "interviews" | "import" | "parsing" | "review" | "plan" | "actions" | "detail" | "day" | "change" | "impact" | "reflection" | "memory" | "reminders" | "privacy" | "phone" | "sources" | "history" | "error";
 
 const sample = "您好，这里是云杉智能。邀请您参加 AI 产品设计师岗位面试，时间为 2026 年 9 月 18 日 10:30，线上腾讯会议：https://meeting.example/interview 。请提前 10 分钟进入。";
 const defaultTimeZone = "Asia/Shanghai";
@@ -97,6 +97,10 @@ export function ReadyDayApp() {
   const [recording, setRecording] = useState(false);
   const [memoryChoices, setMemoryChoices] = useState<Record<string, boolean>>({ reminder_offset: true, route_buffer: true });
   const [historyGlobal, setHistoryGlobal] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [phoneCode, setPhoneCode] = useState("");
+  const [phoneChallenge, setPhoneChallenge] = useState("");
+  const [phoneMasked, setPhoneMasked] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const recognitionRef = useRef<any>(null);
   const headers = useMemo(() => ({ "content-type": "application/json", "x-readyday-session": sessionId }), [sessionId]);
@@ -123,6 +127,23 @@ export function ReadyDayApp() {
       return json;
     } catch (reason: any) {
       const message = String(reason.message || reason); setError(message); notify(message); throw reason;
+    } finally { setBusy(false); }
+  };
+  const phoneAct = async (action: "sendCode" | "verifyCode") => {
+    setBusy(true); setError("");
+    try {
+      const response = await fetch("/api/phone-auth", { method: "POST", headers, body: JSON.stringify({ action, phone, code: phoneCode, challengeId: phoneChallenge }) });
+      const json = await response.json();
+      if (!response.ok) throw new Error(json.error || "手机号验证失败");
+      if (action === "sendCode") {
+        setPhoneChallenge(String(json.challengeId)); setPhoneMasked(String(json.maskedPhone)); setPhoneCode("");
+        notify(`验证码已发送至 ${json.maskedPhone}`);
+      } else {
+        await load(sessionId); setPhoneChallenge(""); setPhoneCode(""); setView("privacy");
+        notify("手机号已绑定，当前数据可跨设备恢复");
+      }
+    } catch (reason: any) {
+      const message = String(reason.message || reason); setError(message); notify(message);
     } finally { setBusy(false); }
   };
 
@@ -298,7 +319,7 @@ export function ReadyDayApp() {
   }, [active, now]);
 
   if (!data && !error) return <main className="loading-stage"><div className="loading-orbit">AI</div><p>正在恢复你的面试进度…</p></main>;
-  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 当前设备可恢复</b><span>{data ? "刷新、改期和历史版本均可恢复" : "首次使用会创建独立体验空间"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={async () => { if (!data) { try { await load(); } catch { return; } } setEntered(true); }}>直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；未绑定账号时，体验数据仅能在当前浏览器恢复。</p></section></main>;
+  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 随时决定是否同步</b><span>{data?.user.phoneBound ? "手机号已绑定，可跨设备恢复" : "先直接使用，需要时再绑定手机号"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={async () => { if (!data) { try { await load(); } catch { return; } } setEntered(true); }}>直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；绑定手机号后可在其他设备恢复数据。</p></section></main>;
 
   const hasInterviews = Boolean(data?.interviews.length);
   const changeMissing = missingFields(change);
@@ -379,7 +400,9 @@ export function ReadyDayApp() {
       <Bottom active="reminders" nav={nav} />
     </>}
 
-    {view === "privacy" && <><Header title="记忆与隐私" /><SectionTitle>已保存的偏好</SectionTitle>{data?.memories.length ? data.memories.map((item) => <Card key={item.id}><div className="row"><div><b>{item.type === "reminder_offset" ? "默认提醒时间" : item.type === "route_buffer" ? "线下路线缓冲" : item.type}</b><p>{item.value} 分钟</p></div><Pill tone={item.enabled ? "green" : "gray"}>{item.enabled ? "启用中" : "已停用"}</Pill></div><div className="split-actions"><Button kind="secondary" onClick={() => act("toggleMemory", { memoryId: item.id }).catch(() => {})}>{item.enabled ? "停用" : "启用"}</Button><Button kind="danger" onClick={async () => { if (!window.confirm("确定删除这项长期偏好吗？")) return; try { await act("deleteMemory", { memoryId: item.id }); } catch {} }}>删除</Button></div></Card>) : <Card><p>还没有保存长期偏好。</p></Card>}<SectionTitle>数据管理</SectionTitle><Card onClick={() => go("sources")}><b>来源文件</b><p>{data?.sources.length || 0} 份 · 可预览或单独删除</p></Card><Card onClick={() => { setHistoryGlobal(true); go("history"); }}><b>全局操作历史</b><p>{data?.auditLogs.length || 0} 条记录 · 覆盖所有面试</p></Card><Card tone="red"><b>重置当前体验数据</b><p>删除当前体验产生的面试、文件、任务和偏好。</p><Button kind="danger" onClick={async () => { if (!window.confirm("确定删除当前体验的全部 ReadyDay 数据吗？")) return; try { await act("reset"); setSelected(""); setView("today"); notify("体验数据已清空"); } catch {} }}>清空我的体验数据</Button></Card><Bottom active="privacy" nav={nav} /></>}
+    {view === "privacy" && <><Header title="记忆与隐私" /><SectionTitle>账号与同步</SectionTitle><Card tone={data?.user.phoneBound ? "green" : "blue"} onClick={data?.user.phoneBound ? undefined : () => go("phone")}><div className="row"><div><b>{data?.user.phoneBound ? `手机号已绑定 · 尾号 ${data.user.phoneLast4}` : "绑定或恢复手机号"}</b><p>{data?.user.phoneBound ? "当前数据已归入手机号账号，可在其他设备验证后恢复。" : "不影响直接使用；验证后会保留当前全部数据并开启跨设备恢复。"}</p></div><Pill tone={data?.user.phoneBound ? "green" : "blue"}>{data?.user.phoneBound ? "已同步" : "可选"}</Pill></div></Card><SectionTitle>已保存的偏好</SectionTitle>{data?.memories.length ? data.memories.map((item) => <Card key={item.id}><div className="row"><div><b>{item.type === "reminder_offset" ? "默认提醒时间" : item.type === "route_buffer" ? "线下路线缓冲" : item.type}</b><p>{item.value} 分钟</p></div><Pill tone={item.enabled ? "green" : "gray"}>{item.enabled ? "启用中" : "已停用"}</Pill></div><div className="split-actions"><Button kind="secondary" onClick={() => act("toggleMemory", { memoryId: item.id }).catch(() => {})}>{item.enabled ? "停用" : "启用"}</Button><Button kind="danger" onClick={async () => { if (!window.confirm("确定删除这项长期偏好吗？")) return; try { await act("deleteMemory", { memoryId: item.id }); } catch {} }}>删除</Button></div></Card>) : <Card><p>还没有保存长期偏好。</p></Card>}<SectionTitle>数据管理</SectionTitle><Card onClick={() => go("sources")}><b>来源文件</b><p>{data?.sources.length || 0} 份 · 可预览或单独删除</p></Card><Card onClick={() => { setHistoryGlobal(true); go("history"); }}><b>全局操作历史</b><p>{data?.auditLogs.length || 0} 条记录 · 覆盖所有面试</p></Card><Card tone="red"><b>重置当前体验数据</b><p>删除当前体验产生的面试、文件、任务和偏好。</p><Button kind="danger" onClick={async () => { if (!window.confirm("确定删除当前体验的全部 ReadyDay 数据吗？")) return; try { await act("reset"); setSelected(""); setView("today"); notify("体验数据已清空"); } catch {} }}>清空我的体验数据</Button></Card><Bottom active="privacy" nav={nav} /></>}
+
+    {view === "phone" && <><Header title="绑定或恢复手机号" back={back} /><p className="muted">验证成功后，当前浏览器里的面试、文件、任务和偏好会合并到该手机号账号。</p>{!data?.system.smsConfigured && <Card tone="amber"><b>短信服务尚未配置</b><p>需要先在阿里云短信服务中配置签名、验证码模板和专用访问凭证；ReadyDay 不会使用固定验证码代替真实短信。</p></Card>}<label className="field-label">中国大陆手机号<input inputMode="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value.replace(/[^\d+\s-]/g, ""))} placeholder="请输入 11 位手机号" /></label>{phoneChallenge && <><ActionHint tone="success">验证码已发送至 {phoneMasked}，5 分钟内有效。</ActionHint><label className="field-label">短信验证码<input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={phoneCode} onChange={(event) => setPhoneCode(event.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="请输入 6 位验证码" /></label></>}{error && <p className="error-text">{error}</p>}<div className="bottom-actions">{phoneChallenge ? <><Button onClick={() => phoneAct("verifyCode")} disabled={phoneCode.length !== 6 || busy} disabledReason="请输入完整的 6 位验证码">{busy ? "正在验证…" : "验证并合并当前数据"}</Button><Button kind="ghost" onClick={() => phoneAct("sendCode")} disabled={busy}>重新发送验证码</Button></> : <Button onClick={() => phoneAct("sendCode")} disabled={!data?.system.smsConfigured || !/^1[3-9]\d{9}$/.test(phone.replace(/[\s-]/g, "")) || busy} disabledReason={!data?.system.smsConfigured ? "请先配置阿里云短信服务" : "请输入有效手机号"}>{busy ? "正在发送…" : "发送验证码"}</Button>}</div><Card><b>隐私说明</b><p>发送验证码时手机号会传给阿里云短信服务；ReadyDay 仅保存不可逆手机号标识和尾号，不在业务数据库保存完整手机号。</p></Card></>}
 
     {view === "sources" && <><Header title="来源文件" back={back} />{data?.sources.length ? data.sources.map((item) => { const interview = data.interviews.find((entry) => entry.id === item.interview_id); return <Card key={item.id}><div className="row"><div><b>{item.filename}</b><p>{interview ? `${interview.company || "待确认公司"} · ${interview.role || "待确认岗位"}` : item.status === "parse_failed" ? "解析失败 · 可返回导入页重试" : "尚未关联面试记录"}</p><small>{item.content_type} · {new Date(item.created_at).toLocaleString("zh-CN")}</small></div><button className="text-link danger-link" onClick={async () => { if (!window.confirm(`删除 ${item.filename}？结构化面试信息会保留，但之后无法对照原文件。`)) return; try { await act("deleteSource", { sourceId: item.id }); notify("来源文件已删除"); } catch {} }}>删除</button></div>{item.content_type === "text/plain" ? <pre className="source-copy">{item.source_text}</pre> : <Button kind="secondary" onClick={() => openSource(item.id)}>打开原文件</Button>}</Card>; }) : <Empty title="没有来源文件" body="上传的截图、PDF 和文本会显示在这里。" action="导入通知" onAction={() => setView("import")} />}</>}
 
@@ -401,4 +424,4 @@ function TaskEditor({ task, timezone = defaultTimeZone, setTask, onSave, onDelet
 function Empty({ title, body, action, onAction }: { title: string; body: string; action: string; onAction: () => void }) { return <div className="empty-state"><span>＋</span><h2>{title}</h2><p>{body}</p><Button onClick={onAction}>{action}</Button></div>; }
 function Bottom({ active, nav }: { active: string; nav: (view: View) => void }) { return <nav className="rd-bottom"><button className={active === "today" ? "active" : ""} onClick={() => nav("today")}><i />今天</button><button className={active === "interviews" ? "active" : ""} onClick={() => nav("interviews")}><i />面试</button><button className={active === "reminders" ? "active" : ""} onClick={() => nav("reminders")}><i />提醒</button><button className={active === "privacy" ? "active" : ""} onClick={() => nav("privacy")}><i />我的</button></nav>; }
 function reasonName(reason: string) { return ({ confirmed_information: "信息确认", user_confirmed_change: "确认变更", legacy_backfill: "历史版本补全" } as Record<string, string>)[reason] || (reason.startsWith("restored_from_v") ? `从 V${reason.replace("restored_from_v", "")} 恢复` : reason); }
-function actionName(action: string) { return ({ source_uploaded: "上传来源文件", parse_completed: "完成通知解析", parse_failed: "解析失败并保留来源", manual_entry_started: "开始手工录入", information_confirmed: "确认面试信息", task_updated: "编辑准备任务", day_check_updated: "更新面试日检查", plan_enabled: "启用计划与提醒", change_preview_created: "生成变更预览", change_applied: "应用面试变更", version_restored: "恢复历史版本", interview_completed: "标记面试完成", completion_undone: "撤销面试完成", reflection_saved: "保存面试复盘", memories_confirmed: "确认长期偏好", interview_archived: "完成归档" } as Record<string, string>)[action] || action; }
+function actionName(action: string) { return ({ source_uploaded: "上传来源文件", parse_completed: "完成通知解析", parse_failed: "解析失败并保留来源", manual_entry_started: "开始手工录入", information_confirmed: "确认面试信息", task_updated: "编辑准备任务", day_check_updated: "更新面试日检查", plan_enabled: "启用计划与提醒", change_preview_created: "生成变更预览", change_applied: "应用面试变更", version_restored: "恢复历史版本", interview_completed: "标记面试完成", completion_undone: "撤销面试完成", reflection_saved: "保存面试复盘", memories_confirmed: "确认长期偏好", interview_archived: "完成归档", phone_code_sent: "发送手机号验证码", phone_bound: "绑定或恢复手机号" } as Record<string, string>)[action] || action; }
