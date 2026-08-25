@@ -64,6 +64,14 @@ test("accepts JD screenshots, PDFs and text files for real AI parsing",async()=>
   assert.match(api,/status='jd_parsed'/); assert.match(api,/JD 文件不存在或已失效/);
 });
 
+test("normalizes long JD analyses instead of rejecting more than ten findings",async()=>{
+  const api=await readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8");
+  const schemaBlock=api.slice(api.indexOf("const jdSchema"),api.indexOf("function normalizeIso"));
+  assert.doesNotMatch(schemaBlock,/maxItems/);
+  assert.match(api,/groundedRequirements[\s\S]*?\.slice\(0, 10\)/);
+  assert.match(api,/按与面试准备的相关性排序/);
+});
+
 test("every product Button has an explicit action",async()=>{
   const client=await readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8");
   const buttons=[...client.matchAll(/<Button\b([^>]*)>/g)];
