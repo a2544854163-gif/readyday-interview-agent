@@ -8,8 +8,9 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interviews (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, company TEXT NOT NULL, role TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, arrival_at TEXT, timezone TEXT NOT NULL, mode TEXT NOT NULL, location TEXT, meeting_url TEXT, status TEXT NOT NULL, current_version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS job_descriptions (interview_id TEXT PRIMARY KEY, raw_text TEXT NOT NULL, analysis TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS job_description_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, version INTEGER NOT NULL, raw_text TEXT NOT NULL, analysis TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interview_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, version INTEGER NOT NULL, snapshot TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS source_documents (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, interview_id TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, r2_key TEXT, source_text TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS source_documents (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, interview_id TEXT, filename TEXT NOT NULL, content_type TEXT NOT NULL, r2_key TEXT, source_text TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL, purpose TEXT NOT NULL DEFAULT 'interview_notice')`,
   `CREATE TABLE IF NOT EXISTS plan_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, interview_version INTEGER NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, plan_version INTEGER NOT NULL, lineage_key TEXT NOT NULL, title TEXT NOT NULL, due_at TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, order_index INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS reminders (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, channel TEXT NOT NULL, scheduled_at TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL)`,
@@ -23,12 +24,18 @@ const schema = [
   `CREATE INDEX IF NOT EXISTS idx_tasks_interview_order ON tasks(interview_id,order_index)`,
   `CREATE INDEX IF NOT EXISTS idx_reminders_interview ON reminders(interview_id)`,
   `CREATE INDEX IF NOT EXISTS idx_sources_user_created ON source_documents(user_id,created_at)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_jd_versions_interview_version ON job_description_versions(interview_id,version)`,
   `CREATE INDEX IF NOT EXISTS idx_phone_challenges_hash_sent ON phone_challenges(phone_hash,sent_at)`,
   `CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)`,
 ];
 
 export async function ensureSchema() {
   await env.DB.batch(schema.map((sql) => env.DB.prepare(sql)));
+  const sourceColumns = (await env.DB.prepare("PRAGMA table_info(source_documents)").all<Row>()).results;
+  if (!sourceColumns.some((column) => column.name === "purpose")) {
+    await env.DB.prepare("ALTER TABLE source_documents ADD COLUMN purpose TEXT NOT NULL DEFAULT 'interview_notice'").run();
+  }
+  await env.DB.prepare("UPDATE source_documents SET purpose='job_description' WHERE status='jd_parsed' AND purpose!='job_description'").run();
 }
 
 export async function currentUser(request: Request): Promise<ReadyDayUser> {
@@ -75,6 +82,12 @@ export async function ensureUser(request: Request) {
             AND interview_versions.version=interviews.current_version
             AND interview_versions.reason!='parsed_draft'
         )`).bind(user.id),
+    env.DB.prepare(`INSERT OR IGNORE INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at)
+      SELECT 'legacy-jd-' || job_descriptions.interview_id || '-' || interviews.current_version,
+        job_descriptions.interview_id,interviews.current_version,job_descriptions.raw_text,
+        job_descriptions.analysis,job_descriptions.engine,job_descriptions.updated_at
+      FROM job_descriptions JOIN interviews ON interviews.id=job_descriptions.interview_id
+      WHERE interviews.user_id=?`).bind(user.id),
     env.DB.prepare(`UPDATE reminders SET status='cancelled'
       WHERE status IN ('planned','due','ready') AND interview_id IN (
         SELECT id FROM interviews WHERE user_id=? AND status IN ('completed','archived')

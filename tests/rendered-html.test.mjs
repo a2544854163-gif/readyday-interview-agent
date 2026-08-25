@@ -36,8 +36,28 @@ test("analyzes an optional JD and maps explicit requirements into plan tasks",as
   assert.match(api,/readyday_job_description_analysis/); assert.match(api,/只提取原文明确写出的职责/); assert.match(api,/job_description_analysis/);
   assert.match(api,/normalizedSource\.includes\(evidence\)/); assert.match(api,/guaranteedJDTasks/);
   assert.match(api,/至少生成一项针对 JD 要求的案例\/材料任务/); assert.match(api,/jdAnalyzed/); assert.match(api,/jobDescriptions:/);
-  assert.match(api,/"job_descriptions"/); assert.match(api,/\["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"\]/);
+  assert.match(api,/"job_descriptions"/); assert.match(api,/"job_description_versions"/);
   assert.match(server,/CREATE TABLE IF NOT EXISTS job_descriptions/); assert.match(schema,/jobDescriptions/); assert.match(migration,/CREATE TABLE `job_descriptions`/);
+});
+
+test("binds every plan version to its JD snapshot and isolates upload purposes",async()=>{
+  const [client,api,server,upload,schema,migration]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+    readFile(new URL("../drizzle/0005_lame_bill_hollister.sql",import.meta.url),"utf8"),
+  ]);
+  assert.match(server,/CREATE TABLE IF NOT EXISTS job_description_versions/);
+  assert.match(schema,/jobDescriptionVersions/); assert.match(migration,/CREATE TABLE `job_description_versions`/);
+  assert.match(api,/SELECT \* FROM job_description_versions WHERE interview_id=\? AND version=\?/);
+  assert.match(api,/targetJD[\s\S]*?DELETE FROM job_descriptions WHERE interview_id=\?/);
+  assert.match(api,/jobDescriptionVersions:/);
+  assert.match(upload,/form\.get\("purpose"\)/); assert.match(upload,/岗位 JD PDF 最多支持 30 页/);
+  assert.match(client,/form\.append\("purpose", "interview_notice"\)/);
+  assert.match(client,/form\.append\("purpose", "job_description"\)/);
+  assert.match(client,/item\.purpose !== "job_description"/);
 });
 
 test("lets existing interviews update JD safely and delete the full record",async()=>{
@@ -288,7 +308,7 @@ test("allows guests to enter without ChatGPT authentication",async()=>{
     readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
   ]);
   assert.match(client,/直接进入 ReadyDay/);
-  assert.match(client,/无需登录；绑定手机号后可在其他设备恢复数据/);
+  assert.match(client,/无需登录；未绑定前请勿清理浏览器数据，绑定手机号后可跨设备恢复/);
   assert.doesNotMatch(client,/signin-with-chatgpt/);
   assert.doesNotMatch(client,/使用 ChatGPT 登录/);
   assert.doesNotMatch(server,/请先登录 ChatGPT/);

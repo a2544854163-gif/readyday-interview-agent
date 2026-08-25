@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 type Item = Record<string, any>;
 type AppState = {
   user: Item; interviews: Item[]; tasks: Item[]; reminders: Item[]; memories: Item[]; reflections: Item[]; sources: Item[]; auditLogs: Item[];
-  interviewVersions: Item[]; planVersions: Item[]; taskVersions: Item[]; jobDescriptions: Item[]; reviewSnapshots: Array<{ interview_id: string; snapshot: Item }>;
+  interviewVersions: Item[]; planVersions: Item[]; taskVersions: Item[]; jobDescriptions: Item[]; jobDescriptionVersions: Item[]; reviewSnapshots: Array<{ interview_id: string; snapshot: Item }>;
   dayChecks: Record<string, boolean>;
   system: { aiConfigured: boolean; provider: string; model: string | null; smsConfigured: boolean };
 };
@@ -156,10 +156,6 @@ export function ReadyDayApp() {
     setSessionId(sid); load(sid).catch((reason) => setError(String(reason.message || reason)));
   }, []);
   useEffect(() => {
-    const clockTimer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(clockTimer);
-  }, []);
-  useEffect(() => {
     if (!entered || !sessionId) return;
     const syncTimer = window.setInterval(() => load(sessionId).catch(() => {}), 60000);
     return () => window.clearInterval(syncTimer);
@@ -174,6 +170,14 @@ export function ReadyDayApp() {
   }, [data, headers]);
 
   const active = useMemo(() => data?.interviews.find((item) => item.id === selected) || data?.interviews[0], [data, selected]);
+  useEffect(() => {
+    setNow(Date.now());
+    if (view !== "day" || !active?.starts_at) return;
+    const target = new Date(active.arrival_at || active.starts_at).getTime();
+    if (!Number.isFinite(target) || target <= Date.now()) return;
+    const clockTimer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(clockTimer);
+  }, [view, active?.starts_at, active?.arrival_at]);
   const todayInterview = useMemo(() => {
     const interviews = (data?.interviews || []).filter((item) => item.status !== "archived");
     const actionKey = (item: Item): [number, number] => {
@@ -200,7 +204,7 @@ export function ReadyDayApp() {
   const reviewMeta = draft?.id === active?.id && parseMeta ? parseMeta : persistedMeta;
   const reviewMissing = missingFields(reviewCandidate);
   const activeSources = data?.sources.filter((item) => item.interview_id === active?.id) || [];
-  const retrySources = data?.sources.filter((item) => !item.interview_id && ["uploaded", "processing", "parse_failed"].includes(item.status)) || [];
+  const retrySources = data?.sources.filter((item) => !item.interview_id && item.purpose !== "job_description" && ["uploaded", "processing", "parse_failed"].includes(item.status)) || [];
   const activeVersions = data?.interviewVersions.filter((item) => item.interview_id === active?.id && item.reason !== "parsed_draft").filter((item, index, items) => items.findIndex((candidate) => candidate.version === item.version) === index) || [];
   const historyInterview = historyGlobal ? null : active;
   const historyVersions = data?.interviewVersions.filter((item) => item.interview_id === historyInterview?.id && item.reason !== "parsed_draft").filter((item, index, items) => items.findIndex((candidate) => candidate.version === item.version) === index) || [];
@@ -229,7 +233,7 @@ export function ReadyDayApp() {
   };
   const upload = async (file?: File) => {
     if (!file) return;
-    setBusy(true); setError(""); const form = new FormData(); form.append("file", file);
+    setBusy(true); setError(""); const form = new FormData(); form.append("file", file); form.append("purpose", "interview_notice");
     try {
       const response = await fetch("/api/upload", { method: "POST", headers: { "x-readyday-session": sessionId }, body: form }); const json = await response.json();
       if (!response.ok) throw new Error(json.error || "上传失败");
@@ -248,7 +252,7 @@ export function ReadyDayApp() {
   const removeUpload = async () => { if (!documentId) return; try { await deleteSourceById(documentId); setDocumentId(""); setUploaded(""); setSource(""); await load(); notify("已移除上传文件"); } catch (reason: any) { notify(String(reason.message || reason)); } };
   const uploadJD = async (file?: File) => {
     if (!file) return;
-    setBusy(true); setError(""); const form = new FormData(); form.append("file", file);
+    setBusy(true); setError(""); const form = new FormData(); form.append("file", file); form.append("purpose", "job_description");
     try {
       const response = await fetch("/api/upload", { method: "POST", headers: { "x-readyday-session": sessionId }, body: form }); const json = await response.json();
       if (!response.ok) throw new Error(json.error || "JD 上传失败");
@@ -317,7 +321,13 @@ export function ReadyDayApp() {
       setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); setHistory(["detail"]); setView("plan"); notify(json.planReason || "JD 已分析，新计划草稿已生成");
     } catch {}
   };
-  const cancelJDEditor = async () => { if (jdDocumentId) { try { await deleteSourceById(jdDocumentId); } catch {} } setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); back(); };
+  const cancelJDEditor = async () => {
+    if (jdDocumentId) {
+      try { await deleteSourceById(jdDocumentId); }
+      catch (reason: any) { notify(String(reason.message || reason)); return; }
+    }
+    setJdDocumentId(""); setJdUploaded(""); setJdDraft(""); back();
+  };
   const saveTask = async () => { if (!editingTask || !active) return; try { await act("updateTask", { interviewId: active.id, taskId: editingTask.id, title: editingTask.title, dueAt: editingTask.due_at, reason: editingTask.reason }); setEditingTask(null); notify("任务已保存"); } catch {} };
   const addTask = async () => { if (!active) return; try { await act("createTask", { interviewId: active.id, title: "新增准备任务", dueAt: new Date(new Date(active.starts_at).getTime() - 3600000).toISOString(), reason: "用户添加" }); notify("已新增任务"); } catch {} };
   const toggleTask = async (interviewId: string, task: Item) => {
@@ -367,9 +377,10 @@ export function ReadyDayApp() {
     if (!active?.starts_at) return "--:--:--"; const target = new Date(active.arrival_at || active.starts_at).getTime(); const seconds = Math.max(0, Math.floor((target - now) / 1000));
     return `${Math.floor(seconds / 3600).toString().padStart(2, "0")}:${Math.floor((seconds % 3600) / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
   }, [active, now]);
+  const countdownExpired = Boolean(active?.starts_at && new Date(active.arrival_at || active.starts_at).getTime() <= now);
 
   if (!data && !error) return <main className="loading-stage"><div className="loading-orbit">AI</div><p>正在恢复你的面试进度…</p></main>;
-  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 随时决定是否同步</b><span>{data?.user.phoneBound ? "手机号已绑定，可跨设备恢复" : "先直接使用，需要时再绑定手机号"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={async () => { if (!data) { try { await load(); } catch { return; } } setEntered(true); }}>直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；绑定手机号后可在其他设备恢复数据。</p></section></main>;
+  if (!entered) return <main className="landing"><section><Pill>ReadyDay</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 随时决定是否同步</b><span>{data?.user.phoneBound ? "手机号已绑定，可跨设备恢复" : "先直接使用，需要时再绑定手机号"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<Button onClick={async () => { if (!data) { try { await load(); } catch { return; } } setEntered(true); }}>直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；未绑定前请勿清理浏览器数据，绑定手机号后可跨设备恢复。</p></section></main>;
 
   const hasInterviews = Boolean(data?.interviews.length);
   const changeMissing = missingFields(change);
@@ -431,7 +442,7 @@ export function ReadyDayApp() {
 
     {view === "jd" && active && <><Header title={activeJD ? "更新岗位 JD" : "补充岗位 JD"} back={cancelJDEditor} /><p className="muted">上传截图、PDF、TXT，或直接粘贴正文。百炼会先读取文件，再提取 JD 原文中明确出现的要求。</p><label className="upload-box compact"><input type="file" accept="image/jpeg,image/png,image/webp,.pdf,.txt" onChange={(event) => uploadJD(event.target.files?.[0])} /><span className="upload-icon">AI</span><b>{jdUploaded || "选择 JD 截图、PDF 或 TXT"}</b><small>最多 12 MB · 无需手工转录</small></label>{jdDocumentId && <div className="split-actions"><Button kind="secondary" onClick={() => openSource(jdDocumentId)}>预览 JD 文件</Button><Button kind="danger" onClick={removeJDUpload}>移除文件</Button></div>}<label className="field-label">或粘贴岗位正文<textarea rows={10} maxLength={12000} value={jdDraft} onChange={(event) => setJdDraft(event.target.value)} placeholder="粘贴岗位职责、任职要求、加分项…" /></label><small className="muted">{jdDraft.length} / 12000</small><Card tone="amber"><b>保存后的影响</b><p>AI 会先展示带原文证据的 JD 分析；当前计划进入历史，新任务作为草稿展示。若此前已启用提醒，需要核对后重新启用。</p></Card><div className="bottom-actions"><Button onClick={saveJD} disabled={busy || (!jdDraft.trim() && !jdDocumentId)} disabledReason={!jdDraft.trim() && !jdDocumentId ? "请粘贴岗位 JD 或上传文件" : "正在解析并生成新计划"}>{busy ? "正在解析 JD…" : "AI 解析并生成新版计划"}</Button><Button kind="ghost" onClick={cancelJDEditor}>取消</Button></div></>}
 
-    {view === "day" && active && <><Header title="面试日" back={back} /><div className="day-hero"><small>距离{active.mode === "online" ? "提前入会" : "建议到达"}</small><strong>{countdown}</strong><p>{active.mode === "online" ? `建议提前 10 分钟进入会议 · ${timeZoneLabel(active.timezone)}` : `建议在 ${fmt(active.arrival_at, active.timezone)} 前到达 · ${timeZoneLabel(active.timezone)}`}</p><Button kind="secondary" onClick={openDestination}>{active.mode === "online" ? "打开会议" : "打开地图"}</Button></div><SectionTitle>现在要做</SectionTitle><Card tone="green"><b>{active.mode === "online" ? "最后检查设备" : "最后检查材料"}</b><p>{active.mode === "online" ? "摄像头 · 麦克风 · 网络" : "身份证 · 作品集 · 笔记本"}</p><Button onClick={async () => { try { await act("setDayCheck", { interviewId: active.id, completed: !checkDone }); notify(checkDone ? "已取消完成" : "检查已完成"); } catch {} }}>{checkDone ? "✓ 已完成检查" : "完成检查"}</Button></Card><SectionTitle>关键入口</SectionTitle><Card onClick={openDestination}><b>{active.mode === "online" ? "会议链接" : "面试地址"}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p></Card><Button kind="secondary" onClick={async () => { try { await act("completeInterview", { interviewId: active.id }); setHistory(["detail"]); setView("reflection"); } catch {} }}>面试结束，标记完成</Button></>}
+    {view === "day" && active && <><Header title="面试日" back={back} /><div className="day-hero"><small>{countdownExpired ? (active.mode === "online" ? "已到建议入会时间" : "已到建议到达时间") : `距离${active.mode === "online" ? "提前入会" : "建议到达"}`}</small><strong>{countdownExpired ? "现在" : countdown}</strong><p>{active.mode === "online" ? `建议提前 10 分钟进入会议 · ${timeZoneLabel(active.timezone)}` : `建议在 ${fmt(active.arrival_at, active.timezone)} 前到达 · ${timeZoneLabel(active.timezone)}`}</p><Button kind="secondary" onClick={openDestination}>{active.mode === "online" ? "打开会议" : "打开地图"}</Button></div><SectionTitle>现在要做</SectionTitle><Card tone="green"><b>{active.mode === "online" ? "最后检查设备" : "最后检查材料"}</b><p>{active.mode === "online" ? "摄像头 · 麦克风 · 网络" : "身份证 · 作品集 · 笔记本"}</p><Button onClick={async () => { try { await act("setDayCheck", { interviewId: active.id, completed: !checkDone }); notify(checkDone ? "已取消完成" : "检查已完成"); } catch {} }}>{checkDone ? "✓ 已完成检查" : "完成检查"}</Button></Card><SectionTitle>关键入口</SectionTitle><Card onClick={openDestination}><b>{active.mode === "online" ? "会议链接" : "面试地址"}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p></Card><Button kind="secondary" onClick={async () => { try { await act("completeInterview", { interviewId: active.id }); setHistory(["detail"]); setView("reflection"); } catch {} }}>面试结束，标记完成</Button></>}
 
     {view === "change" && active && change && <><Header title="更新面试信息" back={back} /><p className="muted">修改不会立即覆盖当前信息。ReadyDay 会先生成完整的新任务与提醒时间，确认后才应用。</p><SelectField label="面试时区" value={change.timezone || defaultTimeZone} onChange={(value) => { setChange(withTimeZone(change, value)); setChangePreview(null); }} options={timeZoneOptions(change.timezone)} warn={changeMissing.includes("timezone")} /><DateField label="开始时间" value={change.starts_at} timezone={change.timezone} onChange={(value) => { setChange({ ...change, starts_at: value, ends_at: isoAtClient(value, 60), arrival_at: isoAtClient(value, change.mode === "offline" ? -30 : -10) }); setChangePreview(null); }} warn={changeMissing.includes("starts_at")} /><SelectField label="面试方式" value={change.mode} onChange={(value) => { setChange({ ...change, mode: value, location: "", meeting_url: "", arrival_at: change.starts_at ? isoAtClient(change.starts_at, value === "offline" ? -30 : -10) : "" }); setChangePreview(null); }} options={[{ value: "online", label: "线上" }, { value: "offline", label: "线下" }]} /><Field label={change.mode === "online" ? "会议链接" : "面试地点"} value={change.mode === "online" ? change.meeting_url : change.location} onChange={(value) => { setChange({ ...change, [change.mode === "online" ? "meeting_url" : "location"]: value }); setChangePreview(null); }} warn={changeMissing.includes(change.mode === "online" ? "meeting_url" : "location")} /><ActionHint tone={changeCount > 0 && !changeMissing.length ? "success" : "default"}>{changeHint}</ActionHint><div className="bottom-actions"><Button onClick={previewInterviewChange} disabled={busy || changeMissing.length > 0 || changeCount === 0} disabledReason={changeHint}>{busy ? "正在生成新计划…" : "生成并查看完整影响"}</Button><Button kind="ghost" onClick={back}>取消变更</Button></div></>}
 

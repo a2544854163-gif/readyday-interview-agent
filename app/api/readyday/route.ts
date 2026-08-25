@@ -198,7 +198,7 @@ async function parseInput(userId: string, sourceText: string, documentId?: strin
   let source = sourceText.trim();
   let document: Row | null = null;
   if (documentId) {
-    document = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=?").bind(documentId, userId).first<Row>();
+    document = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=? AND purpose='interview_notice'").bind(documentId, userId).first<Row>();
     if (!document) throw new Error("上传文件不存在或已失效");
     const persistedSource = String(document.source_text || "").trim();
     if (persistedSource && persistedSource !== source) source = [source, persistedSource].filter(Boolean).join("\n\n");
@@ -307,7 +307,7 @@ async function analyzeJDInput(userId: string, rawText: string, documentId?: stri
   let document: Row | null = null;
   const content: Array<Record<string, unknown>> = [];
   if (documentId) {
-    document = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=? AND (interview_id IS NULL OR interview_id=?)").bind(documentId, userId, interviewId).first<Row>();
+    document = await env.DB.prepare("SELECT * FROM source_documents WHERE id=? AND user_id=? AND purpose='job_description' AND (interview_id IS NULL OR interview_id=?)").bind(documentId, userId, interviewId).first<Row>();
     if (!document) throw new Error("JD 文件不存在或已失效");
     const persistedSource = String(document.source_text || "").trim();
     if (persistedSource && persistedSource !== source) source = [source, persistedSource].filter(Boolean).join("\n\n");
@@ -473,6 +473,7 @@ async function state(request: Request) {
   const interviewVersions = ids.length ? await all(`SELECT * FROM interview_versions WHERE interview_id IN (${marks}) ORDER BY interview_id,version DESC,created_at DESC`, ...ids) : [];
   const planVersions = ids.length ? await all(`SELECT * FROM plan_versions WHERE interview_id IN (${marks}) ORDER BY interview_id,version DESC`, ...ids) : [];
   const jobDescriptionRows = ids.length ? await all(`SELECT * FROM job_descriptions WHERE interview_id IN (${marks})`, ...ids) : [];
+  const jobDescriptionVersionRows = ids.length ? await all(`SELECT * FROM job_description_versions WHERE interview_id IN (${marks}) ORDER BY interview_id,version DESC`, ...ids) : [];
   const reviewSnapshots = interviewVersions
     .filter((item) => item.reason === "parsed_draft")
     .map((item) => ({ interview_id: item.interview_id, snapshot: parseSnapshot(item.snapshot) }))
@@ -506,11 +507,12 @@ async function state(request: Request) {
       WHERE reminders.interview_id IN (${marks}) ORDER BY reminders.scheduled_at`, new Date().toISOString(), ...ids) : [],
     memories: await all("SELECT * FROM memories WHERE user_id=? ORDER BY created_at DESC", user.id),
     reflections: ids.length ? await all(`SELECT * FROM reflections WHERE interview_id IN (${marks})`, ...ids) : [],
-    sources: await all("SELECT id,interview_id,filename,content_type,source_text,status,created_at,CASE WHEN r2_key IS NULL THEN 0 ELSE 1 END has_file FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
+    sources: await all("SELECT id,interview_id,filename,content_type,source_text,status,created_at,purpose,CASE WHEN r2_key IS NULL THEN 0 ELSE 1 END has_file FROM source_documents WHERE user_id=? ORDER BY created_at DESC", user.id),
     auditLogs: await all("SELECT id,interview_id,action,payload,created_at FROM audit_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 50", user.id),
     interviewVersions,
     planVersions,
     jobDescriptions: jobDescriptionRows.map((item) => ({ ...item, analysis: parseSnapshot(item.analysis) })),
+    jobDescriptionVersions: jobDescriptionVersionRows.map((item) => ({ ...item, analysis: parseSnapshot(item.analysis) })),
     reviewSnapshots,
     dayChecks,
     system: { ...aiStatus(), smsConfigured: phoneAuthStatus().configured },
@@ -534,10 +536,10 @@ export async function POST(request: Request) {
       const now = Date.now();
       if (!documentId && sourceText) {
         documentId = crypto.randomUUID();
-        await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)")
-          .bind(documentId, user.id, null, "粘贴的面试通知", "text/plain", null, sourceText, "processing", now).run();
+        await env.DB.prepare("INSERT INTO source_documents (id,user_id,interview_id,filename,content_type,r2_key,source_text,status,created_at,purpose) VALUES (?,?,?,?,?,?,?,?,?,?)")
+          .bind(documentId, user.id, null, "粘贴的面试通知", "text/plain", null, sourceText, "processing", now, "interview_notice").run();
       } else if (documentId) {
-        const sourceDocument = await env.DB.prepare("SELECT id FROM source_documents WHERE id=? AND user_id=?").bind(documentId, user.id).first<Row>();
+        const sourceDocument = await env.DB.prepare("SELECT id FROM source_documents WHERE id=? AND user_id=? AND purpose='interview_notice'").bind(documentId, user.id).first<Row>();
         if (!sourceDocument) return Response.json({ error: "上传文件不存在或已失效" }, { status: 404 });
         await env.DB.prepare("UPDATE source_documents SET source_text=CASE WHEN ?='' THEN source_text ELSE ? END,status='processing' WHERE id=? AND user_id=?")
           .bind(sourceText, sourceText, documentId, user.id).run();
@@ -573,12 +575,18 @@ export async function POST(request: Request) {
         confidence: { company: 0, role: 0, starts_at: 0, mode: 0, location_or_link: 0 },
         evidence: { company: "", role: "", starts_at: "", mode: "", location_or_link: "" },
       };
+      const manualDocumentId = body.documentId ? String(body.documentId) : "";
+      if (manualDocumentId) {
+        const sourceDocument = await env.DB.prepare("SELECT id FROM source_documents WHERE id=? AND user_id=? AND purpose='interview_notice'").bind(manualDocumentId, user.id).first<Row>();
+        if (!sourceDocument) return Response.json({ error: "面试通知来源不存在或类型不正确" }, { status: 404 });
+      }
       await env.DB.batch([
         env.DB.prepare("INSERT INTO interviews VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(id, user.id, "", "", "", "", "", "Asia/Shanghai", "unknown", "", "", "needs_review", 1, now, now),
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, 1, JSON.stringify(blank), "parsed_draft", now),
       ]);
-      if (body.documentId) await env.DB.prepare("UPDATE source_documents SET interview_id=?,status='manual' WHERE id=? AND user_id=?").bind(id, String(body.documentId), user.id).run();
-      else if (blank.source_text) await env.DB.prepare("INSERT INTO source_documents VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "手工录入来源", "text/plain", null, blank.source_text, "manual", now).run();
+      if (manualDocumentId) {
+        await env.DB.prepare("UPDATE source_documents SET interview_id=?,status='manual' WHERE id=? AND user_id=? AND purpose='interview_notice'").bind(id, manualDocumentId, user.id).run();
+      } else if (blank.source_text) await env.DB.prepare("INSERT INTO source_documents (id,user_id,interview_id,filename,content_type,r2_key,source_text,status,created_at,purpose) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), user.id, id, "手工录入来源", "text/plain", null, blank.source_text, "manual", now, "interview_notice").run();
       await audit(user.id, id, "manual_entry_started", {});
       return Response.json({ interviewId: id, parsed: blank, state: await state(request) });
     }
@@ -623,6 +631,8 @@ export async function POST(request: Request) {
         ...(jdResult ? [env.DB.prepare(`INSERT INTO job_descriptions (interview_id,raw_text,analysis,engine,created_at,updated_at)
           VALUES (?,?,?,?,?,?) ON CONFLICT(interview_id) DO UPDATE SET raw_text=excluded.raw_text,analysis=excluded.analysis,engine=excluded.engine,updated_at=excluded.updated_at`)
           .bind(id, jdResult.rawText, JSON.stringify(jdResult.analysis), jdResult.engine, now, now)] : [env.DB.prepare("DELETE FROM job_descriptions WHERE interview_id=?").bind(id)]),
+        ...(jdResult ? [env.DB.prepare("INSERT OR REPLACE INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at) VALUES (?,?,?,?,?,?,?)")
+          .bind(crypto.randomUUID(), id, version, jdResult.rawText, JSON.stringify(jdResult.analysis), jdResult.engine, now)] : []),
         ...(jdDocumentId ? [env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=COALESCE(source_text,?),status='jd_parsed' WHERE id=? AND user_id=?").bind(id, jdResult?.rawText || null, jdDocumentId, user.id)] : []),
         ...tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), "pending", String(task.reason || ""), index)),
       ]);
@@ -654,6 +664,8 @@ export async function POST(request: Request) {
         env.DB.prepare(`INSERT INTO job_descriptions (interview_id,raw_text,analysis,engine,created_at,updated_at)
           VALUES (?,?,?,?,?,?) ON CONFLICT(interview_id) DO UPDATE SET raw_text=excluded.raw_text,analysis=excluded.analysis,engine=excluded.engine,updated_at=excluded.updated_at`)
           .bind(id, jdResult.rawText, JSON.stringify(jdResult.analysis), jdResult.engine, now, now),
+        env.DB.prepare("INSERT INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at) VALUES (?,?,?,?,?,?,?)")
+          .bind(crypto.randomUUID(), id, newVersion, jdResult.rawText, JSON.stringify(jdResult.analysis), jdResult.engine, now),
         ...(jdDocumentId ? [env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=COALESCE(source_text,?),status='jd_parsed' WHERE id=? AND user_id=?").bind(id, jdResult.rawText, jdDocumentId, user.id)] : []),
         env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
         ...tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)")
@@ -746,11 +758,14 @@ export async function POST(request: Request) {
       const oldChannels = [...new Set((await all("SELECT channel FROM reminders WHERE interview_id=?", id)).map((item) => String(item.channel)))];
       const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
       const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
+      const currentJD = await env.DB.prepare("SELECT * FROM job_descriptions WHERE interview_id=?").bind(id).first<Row>();
       await env.DB.batch([
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, JSON.stringify(nextInterview), "user_confirmed_change", now),
         env.DB.prepare("UPDATE interviews SET starts_at=?,ends_at=?,arrival_at=?,timezone=?,mode=?,location=?,meeting_url=?,status='planned',current_version=?,updated_at=? WHERE id=? AND user_id=?").bind(startsAt, endsAt, arrivalAt, change.timezone, change.mode, change.location || "", change.meeting_url || "", version, now, id, user.id),
         env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
         env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, version, "active", now),
+        ...(currentJD ? [env.DB.prepare("INSERT INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at) VALUES (?,?,?,?,?,?,?)")
+          .bind(crypto.randomUUID(), id, version, currentJD.raw_text, currentJD.analysis, currentJD.engine, now)] : []),
         env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
       ]);
       if (nextTasks.length) await env.DB.batch(nextTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), String(task.status || "pending"), String(task.reason || ""), index)));
@@ -788,6 +803,7 @@ export async function POST(request: Request) {
       if (missing.length) return Response.json({ error: "该历史版本信息不完整，无法恢复" }, { status: 400 });
       const targetTasks = await all("SELECT * FROM tasks WHERE interview_id=? AND plan_version=? ORDER BY order_index", id, targetVersion);
       if (!targetTasks.length) return Response.json({ error: "该历史计划没有可恢复的任务" }, { status: 400 });
+      const targetJD = await env.DB.prepare("SELECT * FROM job_description_versions WHERE interview_id=? AND version=?").bind(id, targetVersion).first<Row>();
       const newVersion = Number(owned?.current_version || 1) + 1;
       const now = Date.now();
       const restored = { ...snapshot, current_version: newVersion, status: "draft_plan" };
@@ -797,6 +813,13 @@ export async function POST(request: Request) {
         env.DB.prepare("INSERT INTO interview_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, JSON.stringify(restored), `restored_from_v${targetVersion}`, now),
         env.DB.prepare("UPDATE plan_versions SET status='history' WHERE interview_id=?").bind(id),
         env.DB.prepare("INSERT INTO plan_versions VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, newVersion, "draft", now),
+        ...(targetJD ? [
+          env.DB.prepare(`INSERT INTO job_descriptions (interview_id,raw_text,analysis,engine,created_at,updated_at)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(interview_id) DO UPDATE SET raw_text=excluded.raw_text,analysis=excluded.analysis,engine=excluded.engine,updated_at=excluded.updated_at`)
+            .bind(id, targetJD.raw_text, targetJD.analysis, targetJD.engine, now, now),
+          env.DB.prepare("INSERT INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at) VALUES (?,?,?,?,?,?,?)")
+            .bind(crypto.randomUUID(), id, newVersion, targetJD.raw_text, targetJD.analysis, targetJD.engine, now),
+        ] : [env.DB.prepare("DELETE FROM job_descriptions WHERE interview_id=?").bind(id)]),
         env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
       ]);
       await env.DB.batch(targetTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, newVersion, task.lineage_key, task.title, task.due_at, task.status, task.reason || "", index)));
@@ -842,7 +865,7 @@ export async function POST(request: Request) {
       const sources = await all("SELECT r2_key FROM source_documents WHERE interview_id=? AND user_id=?", id, user.id);
       for (const source of sources) if (source.r2_key) await env.UPLOADS.delete(String(source.r2_key));
       await env.DB.batch([
-        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
+        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions", "job_description_versions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
         env.DB.prepare("DELETE FROM source_documents WHERE interview_id=? AND user_id=?").bind(id, user.id),
         env.DB.prepare("DELETE FROM audit_logs WHERE interview_id=? AND user_id=?").bind(id, user.id),
         env.DB.prepare("DELETE FROM interviews WHERE id=? AND user_id=?").bind(id, user.id),
@@ -852,14 +875,14 @@ export async function POST(request: Request) {
       const sources = await all("SELECT r2_key FROM source_documents WHERE interview_id=? AND user_id=?", id, user.id);
       for (const source of sources) if (source.r2_key) await env.UPLOADS.delete(String(source.r2_key));
       await env.DB.batch([
-        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
+        ...["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions", "job_description_versions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(id)),
         env.DB.prepare("DELETE FROM source_documents WHERE interview_id=? AND user_id=?").bind(id, user.id),
         env.DB.prepare("DELETE FROM audit_logs WHERE interview_id=? AND user_id=?").bind(id, user.id),
         env.DB.prepare("DELETE FROM interviews WHERE id=? AND user_id=?").bind(id, user.id),
       ]);
     } else if (action === "reset") {
       const ids = (await all("SELECT id FROM interviews WHERE user_id=?", user.id)).map((item) => String(item.id));
-      for (const interviewId of ids) await env.DB.batch(["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(interviewId)));
+      for (const interviewId of ids) await env.DB.batch(["interview_versions", "plan_versions", "tasks", "reminders", "reflections", "job_descriptions", "job_description_versions"].map((table) => env.DB.prepare(`DELETE FROM ${table} WHERE interview_id=?`).bind(interviewId)));
       const sources = await all("SELECT r2_key FROM source_documents WHERE user_id=?", user.id);
       for (const source of sources) if (source.r2_key) await env.UPLOADS.delete(String(source.r2_key));
       await env.DB.batch([
