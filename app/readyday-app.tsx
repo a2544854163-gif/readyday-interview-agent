@@ -56,6 +56,24 @@ const withTimeZone = (item: Item, timeZone: string) => {
 };
 const fieldNames: Record<string, string> = { company: "公司", role: "岗位", starts_at: "开始时间", timezone: "时区", mode: "面试方式", location: "面试地点", meeting_url: "会议链接" };
 const modeLabel = (mode: string) => mode === "online" ? "线上" : mode === "offline" ? "线下" : "待确认";
+const friendlyRequestError = (reason: unknown, fallback = "服务暂时不可用，请稍后重试") => {
+  const raw = reason instanceof Error ? reason.message : String(reason || "");
+  if (!raw || /Unexpected token|JSON|Internal Server Error|Failed to fetch|NetworkError|Load failed/i.test(raw)) return fallback;
+  return raw;
+};
+const readApiJSON = async (response: Response, fallback: string) => {
+  const body = await response.text();
+  let json: Item = {};
+  if (body) {
+    try { json = JSON.parse(body); }
+    catch {
+      if (response.ok) throw new Error(fallback);
+      json = { error: fallback };
+    }
+  }
+  if (!response.ok) throw Object.assign(new Error(String(json.error || fallback)), { payload: json });
+  return json;
+};
 
 function missingFields(item?: Item | null) {
   if (!item) return ["company", "role", "starts_at", "mode"];
@@ -123,14 +141,15 @@ export function ReadyDayApp() {
   const [reminderPauseConfirm, setReminderPauseConfirm] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const recognitionRef = useRef<any>(null);
+  const pauseDialogRef = useRef<HTMLElement | null>(null);
+  const pauseTriggerRef = useRef<HTMLElement | null>(null);
   const headers = useMemo(() => ({ "content-type": "application/json", "x-readyday-session": sessionId }), [sessionId]);
   const notify = (message: string) => { setToast(message); window.setTimeout(() => setToast(""), 2800); };
 
   const load = async (sid = sessionId) => {
     if (!sid) return;
     const response = await fetch("/api/readyday", { headers: { "x-readyday-session": sid } });
-    const json = await response.json();
-    if (!response.ok) throw new Error(json.error || "加载失败");
+    const json = await readApiJSON(response, "暂时无法恢复面试进度，请稍后重试");
     setData(json);
     setSelected((current) => current && json.interviews.some((item: Item) => item.id === current) ? current : (json.interviews[0]?.id || ""));
   };
@@ -138,23 +157,24 @@ export function ReadyDayApp() {
     setBusy(true); setError("");
     try {
       const response = await fetch("/api/readyday", { method: "POST", headers, body: JSON.stringify({ action, ...payload }) });
-      const json = await response.json();
-      if (!response.ok) {
-        if (action === "parse" && json.documentId) { setDocumentId(String(json.documentId)); if (json.filename) setUploaded(String(json.filename)); }
-        throw new Error(json.error || "操作失败");
+      let json: Item;
+      try { json = await readApiJSON(response, "操作暂时失败，请稍后重试"); }
+      catch (reason: any) {
+        const payload = reason?.payload || {};
+        if (action === "parse" && payload.documentId) { setDocumentId(String(payload.documentId)); if (payload.filename) setUploaded(String(payload.filename)); }
+        throw reason;
       }
       if (json.state) setData(json.state);
       return json;
     } catch (reason: any) {
-      const message = String(reason.message || reason); setError(message); notify(message); throw reason;
+      const message = friendlyRequestError(reason, "操作暂时失败，请稍后重试"); setError(message); notify(message); throw reason;
     } finally { setBusy(false); }
   };
   const phoneAct = async (action: "sendCode" | "verifyCode") => {
     setBusy(true); setError("");
     try {
       const response = await fetch("/api/phone-auth", { method: "POST", headers, body: JSON.stringify({ action, phone, code: phoneCode, challengeId: phoneChallenge }) });
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || "手机号验证失败");
+      const json = await readApiJSON(response, "手机号验证暂时失败，请稍后重试");
       if (action === "sendCode") {
         setPhoneChallenge(String(json.challengeId)); setPhoneMasked(String(json.maskedPhone)); setPhoneCode("");
         notify(`验证码已发送至 ${json.maskedPhone}`);
@@ -163,15 +183,32 @@ export function ReadyDayApp() {
         notify("手机号已绑定，当前数据可跨设备恢复");
       }
     } catch (reason: any) {
-      const message = String(reason.message || reason); setError(message); notify(message);
+      const message = friendlyRequestError(reason, "手机号验证暂时失败，请稍后重试"); setError(message); notify(message);
     } finally { setBusy(false); }
   };
 
   useEffect(() => {
     let sid = localStorage.getItem("readyday-session");
     if (!sid) { sid = crypto.randomUUID(); localStorage.setItem("readyday-session", sid); }
-    setSessionId(sid); load(sid).catch((reason) => setError(String(reason.message || reason)));
+    setSessionId(sid); load(sid).catch((reason) => setError(friendlyRequestError(reason, "暂时无法恢复面试进度，请稍后重试")));
   }, []);
+  useEffect(() => {
+    if (!reminderPauseConfirm) return;
+    pauseTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = pauseDialogRef.current;
+    const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])') || []);
+    window.setTimeout(() => focusable()[0]?.focus(), 0);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); setReminderPauseConfirm(false); return; }
+      if (event.key !== "Tab") return;
+      const items = focusable(); if (!items.length) return;
+      const first = items[0]; const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => { document.removeEventListener("keydown", onKeyDown); window.setTimeout(() => pauseTriggerRef.current?.focus(), 0); };
+  }, [reminderPauseConfirm]);
   useEffect(() => {
     if (!entered || !sessionId) return;
     const syncTimer = window.setInterval(() => load(sessionId).catch(() => {}), 60000);
@@ -548,8 +585,8 @@ export function ReadyDayApp() {
 
     {view === "history" && <><Header title={historyInterview ? `${historyInterview.company || "面试"} · 版本历史` : "全局操作历史"} back={back} />{historyInterview && historyVersions.length > 0 && <><p className="muted">历史版本只读。准备中记录可将旧版本恢复为新的计划草稿；已完成和归档记录仅供查看。</p>{historyVersions.map((item) => { let snapshot: Item = {}; try { snapshot = JSON.parse(item.snapshot || "{}"); } catch {} const isCurrent = Number(item.version) === Number(historyInterview.current_version); const versionTasks = data?.taskVersions.filter((task) => task.interview_id === historyInterview.id && Number(task.plan_version) === Number(item.version)) || []; return <Card key={item.id} tone={isCurrent ? "green" : "default"}><div className="row"><div><b>V{item.version} · {reasonName(item.reason)}</b><p>{fmt(snapshot.starts_at, snapshot.timezone)} · {modeLabel(snapshot.mode)} · {snapshot.timezone || defaultTimeZone}</p><small>{new Date(item.created_at).toLocaleString("zh-CN")}</small></div><Pill tone={isCurrent ? "green" : "gray"}>{isCurrent ? "当前" : "历史"}</Pill></div><div className="version-tasks">{versionTasks.map((task) => <p key={task.id}>• {task.title} · {task.status === "completed" ? "已完成" : fmt(task.due_at, snapshot.timezone)}</p>)}</div>{!isCurrent && !["completed", "archived"].includes(historyInterview.status) && <Button kind="secondary" onClick={async () => { if (!window.confirm(`将 V${item.version} 恢复为新的计划草稿？`)) return; try { await act("restoreVersion", { interviewId: historyInterview.id, version: item.version }); setHistory(["interviews"]); setView("plan"); notify("历史版本已恢复为新草稿"); } catch {} }}>恢复为新草稿</Button>}</Card>; })}</>}{data?.auditLogs.filter((item) => !historyInterview || item.interview_id === historyInterview.id).length ? <><SectionTitle>操作记录</SectionTitle>{data.auditLogs.filter((item) => !historyInterview || item.interview_id === historyInterview.id).map((item) => { const interview = data.interviews.find((entry) => entry.id === item.interview_id); return <Card key={item.id}><b>{actionName(item.action)}</b><p>{historyInterview ? "" : `${interview?.company || "系统"} · `}{new Date(item.created_at).toLocaleString("zh-CN")}</p></Card>; })}</> : <Card><p>暂无操作记录。</p></Card>}</>}
 
-    {view === "error" && <><Header title="解析遇到问题" back={back} /><div className="center-state error"><div className="error-orbit">!</div><h2>没有生成伪造结果</h2><p>原始输入和上传文件仍然保留</p></div><Card tone="red"><b>{error || "解析失败"}</b><p>你可以重试，也可以直接进入完整的手工录入流程。</p></Card><Button onClick={() => setView("import")}>返回并重试</Button><Button kind="secondary" onClick={startManual}>保留来源并手工录入</Button></>}
-  </div>{bottomActive && <Bottom active={bottomActive} nav={nav} />}{reminderPauseConfirm && <div className="rd-sheet-backdrop" onClick={() => setReminderPauseConfirm(false)}><section className="rd-sheet" role="dialog" aria-modal="true" aria-labelledby="pause-reminder-title" onClick={(event) => event.stopPropagation()}><div className="rd-sheet-handle" /><h2 id="pause-reminder-title">暂停这场面试的提醒？</h2><p>仅暂停 ReadyDay 的应用内和网页通知。任务、计划和面试记录不会删除。</p><Card tone="amber"><b>系统日历需单独管理</b><p>已添加到手机日历的事件不受本次操作影响；如需调整，请前往手机日历处理。</p></Card><Button onClick={pauseReminders} disabled={busy}>{busy ? "正在暂停…" : "确认暂停"}</Button><Button kind="secondary" onClick={() => setReminderPauseConfirm(false)}>取消</Button></section></div>}</section><aside className="experience-panel"><Pill>{data?.system.aiConfigured ? "百炼已连接" : "模型待连接"}</Pill><h2>每一步都可核对，<br />每次变化都可恢复。</h2><p>缺失信息不会被自动补成真实值；改期会生成新的信息与计划版本；提醒会明确区分“计划、到期、触达”。</p><ol><li>输入文本或上传真实文件</li><li>逐字段对照来源并补全必填项</li><li>编辑计划并选择提醒方式</li><li>改期后查看任务替换与版本历史</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside></main>;
+    {view === "error" && <><Header title="解析遇到问题" back={back} /><div className="center-state error"><div className="error-orbit">!</div><h2>没有生成伪造结果</h2><p>原始输入和上传文件仍然保留</p></div><Card tone="red"><b>{friendlyRequestError(error, "解析暂时失败")}</b><p>你可以重试，也可以直接进入完整的手工录入流程。</p></Card><Button onClick={() => setView("import")}>返回并重试</Button><Button kind="secondary" onClick={startManual}>保留来源并手工录入</Button></>}
+  </div>{bottomActive && <Bottom active={bottomActive} nav={nav} />}{reminderPauseConfirm && <div className="rd-sheet-backdrop"><button className="rd-sheet-dismiss-layer" onClick={() => setReminderPauseConfirm(false)} aria-label="关闭暂停提醒确认框" /><section ref={pauseDialogRef} className="rd-sheet" role="dialog" aria-modal="true" aria-labelledby="pause-reminder-title" aria-describedby="pause-reminder-description" tabIndex={-1}><div className="rd-sheet-handle" /><h2 id="pause-reminder-title">暂停这场面试的提醒？</h2><p id="pause-reminder-description">仅暂停 ReadyDay 的应用内和网页通知。任务、计划和面试记录不会删除。</p><Card tone="amber"><b>系统日历需单独管理</b><p>已添加到手机日历的事件不受本次操作影响；如需调整，请前往手机日历处理。</p></Card><Button onClick={pauseReminders} disabled={busy}>{busy ? "正在暂停…" : "确认暂停"}</Button><Button kind="secondary" onClick={() => setReminderPauseConfirm(false)}>取消</Button></section></div>}</section><aside className="experience-panel"><Pill>{data?.system.aiConfigured ? "百炼已连接" : "模型待连接"}</Pill><h2>每一步都可核对，<br />每次变化都可恢复。</h2><p>缺失信息不会被自动补成真实值；改期会生成新的信息与计划版本；提醒会明确区分“计划、到期、触达”。</p><ol><li>输入文本或上传真实文件</li><li>逐字段对照来源并补全必填项</li><li>编辑计划并选择提醒方式</li><li>改期后查看任务替换与版本历史</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside></main>;
 }
 
 function Header({ title, back, step, action, onAction }: { title: string; back?: () => void; step?: string; action?: string; onAction?: () => void }) { return <header className="screen-header"><div className="header-title">{back && <button className="back-button" onClick={back}>‹</button>}<h1>{title}</h1></div>{step && <Pill tone="gray">{step}</Pill>}{action && <button className="text-link" onClick={onAction}>{action}</button>}</header>; }
