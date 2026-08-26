@@ -120,6 +120,7 @@ export function ReadyDayApp() {
   const [jdDocumentId, setJdDocumentId] = useState("");
   const [jdUploaded, setJdUploaded] = useState("");
   const [conflictsAcknowledged, setConflictsAcknowledged] = useState(false);
+  const [reminderPauseConfirm, setReminderPauseConfirm] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const recognitionRef = useRef<any>(null);
   const headers = useMemo(() => ({ "content-type": "application/json", "x-readyday-session": sessionId }), [sessionId]);
@@ -226,7 +227,10 @@ export function ReadyDayApp() {
   const historyInterview = historyGlobal ? null : active;
   const historyVersions = data?.interviewVersions.filter((item) => item.interview_id === historyInterview?.id && item.reason !== "parsed_draft").filter((item, index, items) => items.findIndex((candidate) => candidate.version === item.version) === index) || [];
   const dueReminders = data?.reminders.filter((item) => item.status === "due" && item.channel === "in_app") || [];
-  const activeReminders = data?.reminders.filter((item) => item.status !== "cancelled") || [];
+  const activeReminders = data?.reminders.filter((item) => item.status !== "cancelled" && data.interviews.find((interview) => interview.id === item.interview_id)?.status === "planned") || [];
+  const interviewReminders = data?.reminders.filter((item) => item.interview_id === active?.id) || [];
+  const readyDayReminders = interviewReminders.filter((item) => item.channel !== "ics");
+  const remindersPaused = readyDayReminders.some((item) => item.status === "paused");
   const cancelledReminderCount = data?.reminders.filter((item) => item.status === "cancelled").length || 0;
   const checkDone = Boolean(active && data?.dayChecks?.[active.id]);
   const go = (next: View) => { setHistory((items) => [...items, view]); setView(next); };
@@ -235,7 +239,7 @@ export function ReadyDayApp() {
   const openInterview = (item: Item) => {
     setHistory((items) => [...items, view]);
     const storedJD = data?.jobDescriptions.find((entry) => entry.interview_id === item.id);
-    setSelected(item.id); setDraft(item.status === "needs_review" ? { ...item, job_description: storedJD?.raw_text || "" } : null); setParseMeta(null); setChangePreview(null); setConflictsAcknowledged(false);
+    setSelected(item.id); setDraft(item.status === "needs_review" ? { ...item, job_description: storedJD?.raw_text || "" } : null); setParseMeta(null); setChangePreview(null); setConflictsAcknowledged(false); setReminderPauseConfirm(false);
     setJdDraft(item.status === "needs_review" ? String(storedJD?.raw_text || "") : ""); setJdDocumentId(""); setJdUploaded("");
     setNotes(String(data?.reflections.find((entry) => entry.interview_id === item.id)?.notes || ""));
     setMemoryChoices({ reminder_offset: true, route_buffer: true });
@@ -365,6 +369,14 @@ export function ReadyDayApp() {
     if (!validChannels.length) validChannels = ["in_app"];
     try { await act("enablePlan", { interviewId: active.id, channels: validChannels }); notify("计划与提醒已启用"); setHistory(["interviews"]); setView("detail"); } catch {}
   };
+  const pauseReminders = async () => {
+    if (!active) return;
+    try { await act("pauseReminders", { interviewId: active.id }); setReminderPauseConfirm(false); notify("这场面试的 ReadyDay 提醒已暂停"); } catch {}
+  };
+  const resumeReminders = async () => {
+    if (!active) return;
+    try { await act("resumeReminders", { interviewId: active.id }); notify("这场面试的 ReadyDay 提醒已恢复"); } catch {}
+  };
   const toggleChannel = (id: string) => setChannels((items) => { if (items.includes(id) && items.length === 1) { notify("至少保留一种提醒方式"); return items; } return items.includes(id) ? items.filter((value) => value !== id) : [...items, id]; });
   const previewInterviewChange = async () => {
     if (!active || !change) return;
@@ -448,6 +460,9 @@ export function ReadyDayApp() {
       <Pill tone={["completed", "archived"].includes(active.status) ? "gray" : "green"}>{active.status === "completed" ? "待复盘" : active.status === "archived" ? "已归档" : active.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill>
       <h1 className="role-title">{active.role}</h1>
       <Card><b>{fmt(active.starts_at, active.timezone)}–{fmt(active.ends_at, active.timezone).split(" ").at(-1)}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p><small>{timeZoneLabel(active.timezone)} · 信息与计划版本 V{active.current_version}</small></Card>
+      <SectionTitle>提醒设置</SectionTitle>
+      {!readyDayReminders.length ? <Card><b>没有启用 ReadyDay 提醒</b><p>当前没有应用内或网页通知。你仍可在系统日历中管理已导入的 ICS 事件。</p></Card> : remindersPaused ? <Card tone="amber"><div className="row"><div><b>这场面试的提醒已暂停</b><p>任务、计划和面试记录保持不变；改期后仍保持暂停，直到你主动恢复。</p></div><Pill tone="amber">已暂停</Pill></div><Button onClick={resumeReminders} disabled={busy}>{busy ? "正在恢复…" : "恢复这场面试的提醒"}</Button></Card> : <Card tone="blue"><div className="row"><div><b>ReadyDay 提醒进行中</b><p>{readyDayReminders.map((item) => item.channel === "browser" ? "网页通知" : "应用内提醒").join(" · ")}</p></div><Pill tone="green">已启用</Pill></div><Button kind="secondary" onClick={() => setReminderPauseConfirm(true)}>暂停这场面试的提醒</Button></Card>}
+      {interviewReminders.some((item) => item.channel === "ics") && <ActionHint>ICS 导入系统日历后由手机日历负责，ReadyDay 无法远程暂停；如需关闭，请在系统日历中单独操作。</ActionHint>}
       <SectionTitle>当前下一步</SectionTitle>
       <Card tone="green"><b>{active.status === "archived" ? "本场面试已归档" : active.status === "completed" ? "完成复盘并归档" : pendingTask?.title || "所有准备已完成"}</b><p>{active.status === "archived" ? "历史记录保持只读" : active.status === "completed" ? (reflection ? "复盘已保存，请确认偏好后归档" : "记录本场问题、回答与后续行动") : pendingTask ? fmt(pendingTask.due_at, active.timezone) : "可进入面试日模式"}</p>{pendingTask && active.status === "planned" && <Button onClick={() => toggleTask(active.id, pendingTask)}>标记完成</Button>}</Card>
       <SectionTitle>准备进度 <span>{tasks.filter((item) => item.status === "completed").length} / {tasks.filter((item) => item.status !== "cancelled").length}</span></SectionTitle>
@@ -479,7 +494,7 @@ export function ReadyDayApp() {
         const interview = data?.interviews.find((entry) => entry.id === item.interview_id);
         const reminderAction = item.channel === "ics" ? () => downloadICS(item.interview_id) : item.status === "due" ? () => act("markReminderDelivered", { interviewId: item.interview_id, reminderId: item.id }).then(() => notify("提醒已标记为已读")).catch(() => {}) : undefined;
         const channelName = item.channel === "in_app" ? "应用内提醒" : item.channel === "browser" ? "网页通知" : "ICS 日历文件";
-        return <Card key={item.id} tone={item.status === "due" ? "amber" : "default"} onClick={reminderAction}><div className="row"><div><b>{interview?.company || "面试"} · {interview?.role || "待确认岗位"}</b><p>{channelName} · {item.detail}</p><small>{fmt(item.scheduled_at, interview?.timezone)} · {timeZoneLabel(interview?.timezone)}</small></div><Pill tone={item.status === "due" ? "amber" : item.status === "ready" ? "blue" : "gray"}>{item.status === "due" ? "现在提醒" : item.status === "ready" ? "点击下载" : item.status === "delivered" ? "已触达" : "已计划"}</Pill></div></Card>;
+        return <Card key={item.id} tone={item.status === "due" || item.status === "paused" ? "amber" : "default"} onClick={reminderAction}><div className="row"><div><b>{interview?.company || "面试"} · {interview?.role || "待确认岗位"}</b><p>{channelName} · {item.detail}</p><small>{fmt(item.scheduled_at, interview?.timezone)} · {timeZoneLabel(interview?.timezone)}</small></div><Pill tone={item.status === "due" || item.status === "paused" ? "amber" : item.status === "ready" ? "blue" : "gray"}>{item.status === "due" ? "现在提醒" : item.status === "paused" ? "已暂停" : item.status === "ready" ? "点击下载" : item.status === "delivered" ? "已触达" : "已计划"}</Pill></div></Card>;
       })}
       {cancelledReminderCount > 0 && <Card><b>{cancelledReminderCount} 个历史提醒已自动结束</b><p>对应面试已经完成或归档，不再触达。</p></Card>}
       <Card tone="amber"><b>网页通知仅在页面运行时触达</b><p>{typeof Notification !== "undefined" ? `当前权限：${Notification.permission}。关闭 ReadyDay 后，请以系统日历提醒为准。` : "当前浏览器不支持；请使用 ICS 加入系统日历。"}</p></Card>
@@ -496,7 +511,7 @@ export function ReadyDayApp() {
     {view === "history" && <><Header title={historyInterview ? `${historyInterview.company || "面试"} · 版本历史` : "全局操作历史"} back={back} />{historyInterview && historyVersions.length > 0 && <><p className="muted">历史版本只读。准备中记录可将旧版本恢复为新的计划草稿；已完成和归档记录仅供查看。</p>{historyVersions.map((item) => { let snapshot: Item = {}; try { snapshot = JSON.parse(item.snapshot || "{}"); } catch {} const isCurrent = Number(item.version) === Number(historyInterview.current_version); const versionTasks = data?.taskVersions.filter((task) => task.interview_id === historyInterview.id && Number(task.plan_version) === Number(item.version)) || []; return <Card key={item.id} tone={isCurrent ? "green" : "default"}><div className="row"><div><b>V{item.version} · {reasonName(item.reason)}</b><p>{fmt(snapshot.starts_at, snapshot.timezone)} · {modeLabel(snapshot.mode)} · {snapshot.timezone || defaultTimeZone}</p><small>{new Date(item.created_at).toLocaleString("zh-CN")}</small></div><Pill tone={isCurrent ? "green" : "gray"}>{isCurrent ? "当前" : "历史"}</Pill></div><div className="version-tasks">{versionTasks.map((task) => <p key={task.id}>• {task.title} · {task.status === "completed" ? "已完成" : fmt(task.due_at, snapshot.timezone)}</p>)}</div>{!isCurrent && !["completed", "archived"].includes(historyInterview.status) && <Button kind="secondary" onClick={async () => { if (!window.confirm(`将 V${item.version} 恢复为新的计划草稿？`)) return; try { await act("restoreVersion", { interviewId: historyInterview.id, version: item.version }); setHistory(["interviews"]); setView("plan"); notify("历史版本已恢复为新草稿"); } catch {} }}>恢复为新草稿</Button>}</Card>; })}</>}{data?.auditLogs.filter((item) => !historyInterview || item.interview_id === historyInterview.id).length ? <><SectionTitle>操作记录</SectionTitle>{data.auditLogs.filter((item) => !historyInterview || item.interview_id === historyInterview.id).map((item) => { const interview = data.interviews.find((entry) => entry.id === item.interview_id); return <Card key={item.id}><b>{actionName(item.action)}</b><p>{historyInterview ? "" : `${interview?.company || "系统"} · `}{new Date(item.created_at).toLocaleString("zh-CN")}</p></Card>; })}</> : <Card><p>暂无操作记录。</p></Card>}</>}
 
     {view === "error" && <><Header title="解析遇到问题" back={back} /><div className="center-state error"><div className="error-orbit">!</div><h2>没有生成伪造结果</h2><p>原始输入和上传文件仍然保留</p></div><Card tone="red"><b>{error || "解析失败"}</b><p>你可以重试，也可以直接进入完整的手工录入流程。</p></Card><Button onClick={() => setView("import")}>返回并重试</Button><Button kind="secondary" onClick={startManual}>保留来源并手工录入</Button></>}
-  </div>{bottomActive && <Bottom active={bottomActive} nav={nav} />}</section><aside className="experience-panel"><Pill>{data?.system.aiConfigured ? "百炼已连接" : "模型待连接"}</Pill><h2>每一步都可核对，<br />每次变化都可恢复。</h2><p>缺失信息不会被自动补成真实值；改期会生成新的信息与计划版本；提醒会明确区分“计划、到期、触达”。</p><ol><li>输入文本或上传真实文件</li><li>逐字段对照来源并补全必填项</li><li>编辑计划并选择提醒方式</li><li>改期后查看任务替换与版本历史</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside></main>;
+  </div>{bottomActive && <Bottom active={bottomActive} nav={nav} />}{reminderPauseConfirm && <div className="rd-sheet-backdrop" onClick={() => setReminderPauseConfirm(false)}><section className="rd-sheet" role="dialog" aria-modal="true" aria-labelledby="pause-reminder-title" onClick={(event) => event.stopPropagation()}><div className="rd-sheet-handle" /><h2 id="pause-reminder-title">暂停这场面试的提醒？</h2><p>仅暂停 ReadyDay 的应用内和网页通知。任务、计划和面试记录不会删除。</p><Card tone="amber"><b>系统日历提醒不会被远程关闭</b><p>如已导入 ICS，请前往手机日历单独关闭。</p></Card><Button onClick={pauseReminders} disabled={busy}>{busy ? "正在暂停…" : "确认暂停"}</Button><Button kind="secondary" onClick={() => setReminderPauseConfirm(false)}>取消</Button></section></div>}</section><aside className="experience-panel"><Pill>{data?.system.aiConfigured ? "百炼已连接" : "模型待连接"}</Pill><h2>每一步都可核对，<br />每次变化都可恢复。</h2><p>缺失信息不会被自动补成真实值；改期会生成新的信息与计划版本；提醒会明确区分“计划、到期、触达”。</p><ol><li>输入文本或上传真实文件</li><li>逐字段对照来源并补全必填项</li><li>编辑计划并选择提醒方式</li><li>改期后查看任务替换与版本历史</li></ol><button className="panel-link" onClick={() => setEntered(false)}>查看产品说明</button></aside></main>;
 }
 
 function Header({ title, back, step, action, onAction }: { title: string; back?: () => void; step?: string; action?: string; onAction?: () => void }) { return <header className="screen-header"><div className="header-title">{back && <button className="back-button" onClick={back}>‹</button>}<h1>{title}</h1></div>{step && <Pill tone="gray">{step}</Pill>}{action && <button className="text-link" onClick={onAction}>{action}</button>}</header>; }
@@ -511,4 +526,4 @@ function TaskEditor({ task, timezone = defaultTimeZone, setTask, onSave, onDelet
 function Empty({ title, body, action, onAction }: { title: string; body: string; action: string; onAction: () => void }) { return <div className="empty-state"><span>＋</span><h2>{title}</h2><p>{body}</p><Button onClick={onAction}>{action}</Button></div>; }
 function Bottom({ active, nav }: { active: string; nav: (view: View) => void }) { return <nav className="rd-bottom"><button className={active === "today" ? "active" : ""} onClick={() => nav("today")}><i />今天</button><button className={active === "interviews" ? "active" : ""} onClick={() => nav("interviews")}><i />面试</button><button className={active === "reminders" ? "active" : ""} onClick={() => nav("reminders")}><i />提醒</button><button className={active === "privacy" ? "active" : ""} onClick={() => nav("privacy")}><i />我的</button></nav>; }
 function reasonName(reason: string) { return ({ confirmed_information: "信息确认", user_confirmed_change: "确认变更", legacy_backfill: "历史版本补全" } as Record<string, string>)[reason] || (reason.startsWith("restored_from_v") ? `从 V${reason.replace("restored_from_v", "")} 恢复` : reason); }
-function actionName(action: string) { return ({ source_uploaded: "上传来源文件", parse_completed: "完成通知解析", parse_failed: "解析失败并保留来源", manual_entry_started: "开始手工录入", information_confirmed: "确认面试信息", task_updated: "编辑准备任务", day_check_updated: "更新面试日检查", plan_enabled: "启用计划与提醒", change_preview_created: "生成变更预览", change_applied: "应用面试变更", version_restored: "恢复历史版本", interview_completed: "标记面试完成", completion_undone: "撤销面试完成", reflection_saved: "保存面试复盘", memories_confirmed: "确认长期偏好", interview_archived: "完成归档", phone_code_sent: "发送手机号验证码", phone_bound: "绑定或恢复手机号" } as Record<string, string>)[action] || action; }
+function actionName(action: string) { return ({ source_uploaded: "上传来源文件", parse_completed: "完成通知解析", parse_failed: "解析失败并保留来源", manual_entry_started: "开始手工录入", information_confirmed: "确认面试信息", task_updated: "编辑准备任务", day_check_updated: "更新面试日检查", plan_enabled: "启用计划与提醒", reminders_paused: "暂停本场提醒", reminders_resumed: "恢复本场提醒", change_preview_created: "生成变更预览", change_applied: "应用面试变更", version_restored: "恢复历史版本", interview_completed: "标记面试完成", completion_undone: "撤销面试完成", reflection_saved: "保存面试复盘", memories_confirmed: "确认长期偏好", interview_archived: "完成归档", phone_code_sent: "发送手机号验证码", phone_bound: "绑定或恢复手机号" } as Record<string, string>)[action] || action; }

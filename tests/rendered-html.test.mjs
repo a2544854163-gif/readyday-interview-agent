@@ -24,11 +24,30 @@ test("includes real input, editable tasks, reminders and versioned backend actio
     readFile(new URL("../app/api/calendar/route.ts",import.meta.url),"utf8"),
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
-  for(const action of ["parse","confirm","updateJD","updateTask","createTask","deleteTask","enablePlan","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","deleteInterview","discardInterview"])assert.match(api,new RegExp(action));
+  for(const action of ["parse","confirm","updateJD","updateTask","createTask","deleteTask","enablePlan","pauseReminders","resumeReminders","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","deleteInterview","discardInterview"])assert.match(api,new RegExp(action));
   for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
   assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
   assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
+});
+
+test("pauses and resumes one interview without deleting tasks or changing ICS",async()=>{
+  const [client,api,css]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/globals.css",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/暂停这场面试的提醒/);
+  assert.match(client,/恢复这场面试的提醒/);
+  assert.match(client,/系统日历提醒不会被远程关闭/);
+  assert.match(client,/任务、计划和面试记录不会删除/);
+  assert.match(api,/action === "pauseReminders"/);
+  assert.match(api,/channel!='ics' AND status IN \('planned','due'\)/);
+  assert.match(api,/UPDATE reminders SET status='paused'/);
+  assert.match(api,/action === "resumeReminders"/);
+  assert.match(api,/CASE WHEN scheduled_at<=\? THEN 'due' ELSE 'planned'/);
+  assert.match(api,/remindersWerePaused \? "paused" : "planned"/);
+  assert.match(css,/\.rd-sheet-backdrop\{position:absolute;inset:0;z-index:40/);
 });
 
 test("analyzes an optional JD and maps explicit requirements into plan tasks",async()=>{

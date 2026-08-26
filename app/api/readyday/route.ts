@@ -474,15 +474,18 @@ async function buildChangePreview(owned: Row, changeInput: Payload, userId: stri
     tasks.push({ ...task, due_at: new Date(Math.min(shifted, new Date(startsAt).getTime() - 10 * 60000)).toISOString(), status: "pending" });
   }
   tasks.sort((left, right) => new Date(String(left.due_at)).getTime() - new Date(String(right.due_at)).getTime());
-  const channels = [...new Set((await all("SELECT channel FROM reminders WHERE interview_id=?", owned.id)).map((item) => String(item.channel)))];
+  const oldReminderRows = await all("SELECT channel,status FROM reminders WHERE interview_id=?", owned.id);
+  const channels = [...new Set(oldReminderRows.map((item) => String(item.channel)))];
+  const remindersWerePaused = oldReminderRows.some((item) => item.channel !== "ics" && item.status === "paused");
   const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(userId).first<Row>();
   const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
-  const reminders = channels.map((channel) => ({ channel, scheduled_at: channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), reminder_offset: reminderOffset }));
+  const reminders = channels.map((channel) => ({ channel, scheduled_at: channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), reminder_offset: reminderOffset, status: channel === "ics" ? "ready" : remindersWerePaused ? "paused" : "planned" }));
   const conflicts = await findScheduleConflicts(userId, nextInterview, String(owned.id));
   const impactSummary = {
     rescheduledTaskCount: tasks.filter((task) => task.status === "pending").length,
     completedPreservedCount: tasks.filter((task) => task.status === "completed").length,
     reminderCount: reminders.length,
+    remindersRemainPaused: remindersWerePaused,
     oldVersionPreserved: true,
   };
   return { change: nextInterview, tasks, reminders, conflicts, impactSummary, version: nextInterview.current_version, baseVersion: Number(owned.current_version || 1), delta };
@@ -693,7 +696,7 @@ export async function POST(request: Request) {
         env.DB.prepare("INSERT INTO job_description_versions (id,interview_id,version,raw_text,analysis,engine,created_at) VALUES (?,?,?,?,?,?,?)")
           .bind(crypto.randomUUID(), id, newVersion, jdResult.rawText, JSON.stringify(jdResult.analysis), jdResult.engine, now),
         ...(jdDocumentId ? [env.DB.prepare("UPDATE source_documents SET interview_id=?,source_text=COALESCE(source_text,?),status='jd_parsed' WHERE id=? AND user_id=?").bind(id, jdResult.rawText, jdDocumentId, user.id)] : []),
-        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready','paused')").bind(id),
         ...tasks.map((task: Payload, index: number) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)")
           .bind(crypto.randomUUID(), id, newVersion, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(String(owned.starts_at), -(index + 1) * 60)), "pending", String(task.reason || ""), index)),
       ]);
@@ -740,6 +743,18 @@ export async function POST(request: Request) {
       const start = String(owned?.starts_at);
       await env.DB.batch(channels.map((channel: string) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? start : isoAt(start, -reminderOffset), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
       await audit(user.id, id, "plan_enabled", { channels, reminderOffset });
+    } else if (action === "pauseReminders") {
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以暂停提醒" }, { status: 400 });
+      const activeCount = await env.DB.prepare("SELECT COUNT(*) count FROM reminders WHERE interview_id=? AND channel!='ics' AND status IN ('planned','due')").bind(id).first<{ count: number }>();
+      if (!activeCount?.count) return Response.json({ error: "这场面试没有可暂停的 ReadyDay 提醒" }, { status: 400 });
+      await env.DB.prepare("UPDATE reminders SET status='paused' WHERE interview_id=? AND channel!='ics' AND status IN ('planned','due')").bind(id).run();
+      await audit(user.id, id, "reminders_paused", { scope: "readyday_only", excludes: ["ics"] });
+    } else if (action === "resumeReminders") {
+      if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以恢复提醒" }, { status: 400 });
+      const pausedCount = await env.DB.prepare("SELECT COUNT(*) count FROM reminders WHERE interview_id=? AND channel!='ics' AND status='paused'").bind(id).first<{ count: number }>();
+      if (!pausedCount?.count) return Response.json({ error: "这场面试没有已暂停的提醒" }, { status: 400 });
+      await env.DB.prepare("UPDATE reminders SET status=CASE WHEN scheduled_at<=? THEN 'due' ELSE 'planned' END WHERE interview_id=? AND channel!='ics' AND status='paused'").bind(new Date().toISOString(), id).run();
+      await audit(user.id, id, "reminders_resumed", { scope: "readyday_only", excludes: ["ics"] });
     } else if (action === "previewChange") {
       if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以改期或变更方式" }, { status: 400 });
       const preview = await buildChangePreview(owned!, body.change as Payload, user.id);
@@ -785,6 +800,7 @@ export async function POST(request: Request) {
       }
       nextTasks.sort((left, right) => new Date(String(left.due_at)).getTime() - new Date(String(right.due_at)).getTime());
       const oldChannels = [...new Set((await all("SELECT channel FROM reminders WHERE interview_id=?", id)).map((item) => String(item.channel)))];
+      const remindersWerePaused = storedPreview.impactSummary?.remindersRemainPaused === true;
       const preference = await env.DB.prepare("SELECT value FROM memories WHERE user_id=? AND type='reminder_offset' AND enabled=1 ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
       const reminderOffset = Math.max(5, Math.min(1440, Number(preference?.value || 60)));
       const currentJD = await env.DB.prepare("SELECT * FROM job_descriptions WHERE interview_id=?").bind(id).first<Row>();
@@ -798,13 +814,13 @@ export async function POST(request: Request) {
         env.DB.prepare("DELETE FROM reminders WHERE interview_id=?").bind(id),
       ]);
       if (nextTasks.length) await env.DB.batch(nextTasks.map((task, index) => env.DB.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(), id, version, String(task.lineage_key || `task-${index}`), String(task.title), normalizeIso(task.due_at, isoAt(startsAt, -(index + 1) * 60)), String(task.status || "pending"), String(task.reason || ""), index)));
-      if (oldChannels.length) await env.DB.batch(oldChannels.map((channel) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), channel === "ics" ? "ready" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
+      if (oldChannels.length) await env.DB.batch(oldChannels.map((channel) => env.DB.prepare("INSERT INTO reminders VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, channel, channel === "ics" ? startsAt : isoAt(startsAt, -reminderOffset), channel === "ics" ? "ready" : remindersWerePaused ? "paused" : "planned", channel === "ics" ? "下载日历事件" : channel === "browser" ? `面试前 ${reminderOffset} 分钟网页通知（页面运行时）` : `面试前 ${reminderOffset} 分钟应用内提醒`)));
       await audit(user.id, id, "change_applied", { fromVersion: version - 1, toVersion: version, deltaMinutes: Math.round(delta / 60000), modeChanged: owned?.mode !== change.mode, taskCount: nextTasks.length });
     } else if (action === "completeInterview") {
       if (owned?.status !== "planned") return Response.json({ error: "只有准备中的面试可以标记完成" }, { status: 400 });
       await env.DB.batch([
         env.DB.prepare("UPDATE interviews SET status='completed',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
-        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready','paused')").bind(id),
       ]);
       await audit(user.id, id, "interview_completed", {});
     } else if (action === "undoComplete") {
@@ -819,7 +835,7 @@ export async function POST(request: Request) {
       if (owned?.status !== "completed") return Response.json({ error: "请先标记面试完成" }, { status: 400 });
       await env.DB.batch([
         env.DB.prepare("UPDATE interviews SET status='archived',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
-        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready')").bind(id),
+        env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready','paused')").bind(id),
       ]);
       await audit(user.id, id, "interview_archived", {});
     } else if (action === "restoreVersion") {
