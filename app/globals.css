@@ -67,6 +67,7 @@ h1,h2,h3,p,b,small,span,li,label,button { overflow-wrap:anywhere; }
 /* Production containment: imported notification/JD text must never escape the phone canvas. */
 .app-scroll>*{min-width:0;max-width:100%}
 .rd-card,.task-line,.task-copy,.field-label,.upload-box,.row,.row>*{min-width:0;max-width:100%}
+.interview-list-main{display:block;width:100%;padding:0;border:0;background:transparent;color:inherit;text-align:left;font:inherit;cursor:pointer}.interview-list-main:focus-visible{outline:3px solid rgba(20,174,105,.28);outline-offset:5px;border-radius:10px}.interview-reminder-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}.interview-reminder-row>div{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}.interview-reminder-row small{font-size:12px;line-height:1.45}.compact-control{flex:none;min-width:58px;min-height:36px;padding:0 12px;border:1px solid #e5b44a;border-radius:12px;background:#fff8e6;color:#815f12;font-weight:760;cursor:pointer}.compact-control.resume{border-color:rgba(20,174,105,.24);background:var(--green-soft);color:var(--green-dark)}.compact-control:disabled{opacity:.5;cursor:not-allowed}
 .row{min-width:0}
 .filter-row{flex-wrap:wrap}
 .split-actions{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}

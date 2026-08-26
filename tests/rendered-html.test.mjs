@@ -41,6 +41,10 @@ test("pauses and resumes one interview without deleting tasks or changing ICS",a
   assert.match(client,/恢复这场面试的提醒/);
   assert.match(client,/系统日历提醒不会被远程关闭/);
   assert.match(client,/任务、计划和面试记录不会删除/);
+  assert.match(client,/interview-reminder-row/);
+  assert.match(client,/提醒已暂停/);
+  assert.match(client,/未开启提醒/);
+  assert.match(client,/resumeReminders\(item\.id\)/);
   assert.match(api,/action === "pauseReminders"/);
   assert.match(api,/channel!='ics' AND status IN \('planned','due'\)/);
   assert.match(api,/UPDATE reminders SET status='paused'/);
@@ -48,6 +52,8 @@ test("pauses and resumes one interview without deleting tasks or changing ICS",a
   assert.match(api,/CASE WHEN scheduled_at<=\? THEN 'due' ELSE 'planned'/);
   assert.match(api,/remindersWerePaused \? "paused" : "planned"/);
   assert.match(css,/\.rd-sheet-backdrop\{position:absolute;inset:0;z-index:40/);
+  assert.match(css,/\.interview-reminder-row\{/);
+  assert.match(css,/\.compact-control\.resume\{/);
 });
 
 test("analyzes an optional JD and maps explicit requirements into plan tasks",async()=>{

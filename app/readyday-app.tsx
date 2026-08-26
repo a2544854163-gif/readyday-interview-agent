@@ -369,13 +369,13 @@ export function ReadyDayApp() {
     if (!validChannels.length) validChannels = ["in_app"];
     try { await act("enablePlan", { interviewId: active.id, channels: validChannels }); notify("计划与提醒已启用"); setHistory(["interviews"]); setView("detail"); } catch {}
   };
-  const pauseReminders = async () => {
-    if (!active) return;
-    try { await act("pauseReminders", { interviewId: active.id }); setReminderPauseConfirm(false); notify("这场面试的 ReadyDay 提醒已暂停"); } catch {}
+  const pauseReminders = async (interviewId = active?.id) => {
+    if (!interviewId) return;
+    try { await act("pauseReminders", { interviewId }); setReminderPauseConfirm(false); notify("这场面试的 ReadyDay 提醒已暂停"); } catch {}
   };
-  const resumeReminders = async () => {
-    if (!active) return;
-    try { await act("resumeReminders", { interviewId: active.id }); notify("这场面试的 ReadyDay 提醒已恢复"); } catch {}
+  const resumeReminders = async (interviewId = active?.id) => {
+    if (!interviewId) return;
+    try { await act("resumeReminders", { interviewId }); notify("这场面试的 ReadyDay 提醒已恢复"); } catch {}
   };
   const toggleChannel = (id: string) => setChannels((items) => { if (items.includes(id) && items.length === 1) { notify("至少保留一种提醒方式"); return items; } return items.includes(id) ? items.filter((value) => value !== id) : [...items, id]; });
   const previewInterviewChange = async () => {
@@ -439,7 +439,30 @@ export function ReadyDayApp() {
       {!hasInterviews ? <Empty title="还没有面试记录" body="导入一份真实通知，ReadyDay 会从你的内容开始建立计划。" action="导入通知" onAction={() => go("import")} /> : <><Pill>待继续</Pill><Card tone="green"><small>{todayInterview?.company || "待确认公司"} · {todayInterview?.role || "待确认岗位"}</small><h2>{todayInterview?.status === "needs_review" ? "继续核对面试信息" : todayInterview?.status === "draft_plan" ? "继续编辑并启用计划" : (todayTasks.find((task) => task.interview_id === todayInterview?.id)?.title || (todayInterview?.status === "completed" ? "完成复盘并归档" : "准备已经完成"))}</h2><p>{fmt(todayInterview?.starts_at, todayInterview?.timezone)}</p><Button onClick={() => todayInterview && openInterview(todayInterview)}>{todayInterview?.status === "needs_review" ? "继续核对" : todayInterview?.status === "draft_plan" ? "查看计划草稿" : "查看面试"}</Button></Card><SectionTitle>最优先的准备</SectionTitle>{todayTasks.slice(0, 3).map((task) => { const interview = data?.interviews.find((item) => item.id === task.interview_id); return <Task key={task.id} task={task} timezone={interview?.timezone} context={`${interview?.company || "待确认公司"} · ${interview?.role || "待确认岗位"}`} onClick={() => toggleTask(task.interview_id, task)} />; })}{!todayTasks.length && <Card><p>当前没有未完成的准备任务。</p></Card>}</>}
       <Bottom active="today" nav={nav} /></>}
 
-    {view === "interviews" && <><Header title="面试" action="＋ 新建" onAction={() => go("import")} />{!hasInterviews ? <Empty title="面试列表为空" body="新建记录后，准备任务和提醒会集中显示在这里。" action="新建面试" onAction={() => go("import")} /> : data?.interviews.map((item) => <Card key={item.id} onClick={() => openInterview(item)}><div className="row"><div><b>{item.company || "待确认公司"}</b><p>{item.role || "待确认岗位"}</p><small>{fmt(item.starts_at, item.timezone)}</small></div><Pill tone={item.status === "needs_review" ? "amber" : ["completed", "archived"].includes(item.status) ? "gray" : "green"}>{item.status === "needs_review" ? "待核对" : item.status === "completed" ? "待复盘" : item.status === "archived" ? "已归档" : item.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill></div></Card>)}<Bottom active="interviews" nav={nav} /></>}
+    {view === "interviews" && <>
+      <Header title="面试" action="＋ 新建" onAction={() => go("import")} />
+      {!hasInterviews ? <Empty title="面试列表为空" body="新建记录后，准备任务和提醒会集中显示在这里。" action="新建面试" onAction={() => go("import")} /> : data?.interviews.map((item) => {
+        const reminders = data.reminders.filter((entry) => entry.interview_id === item.id && entry.channel !== "ics" && entry.status !== "cancelled");
+        const reminderState = reminders.some((entry) => entry.status === "paused")
+          ? { key: "paused", label: "提醒已暂停", detail: "不会触达，任务仍保留", tone: "amber" }
+          : reminders.some((entry) => ["planned", "due"].includes(entry.status))
+            ? { key: "active", label: "提醒中", detail: reminders.some((entry) => entry.status === "due") ? "现在有提醒待处理" : "ReadyDay 将按计划触达", tone: "green" }
+            : reminders.length
+              ? { key: "delivered", label: "提醒已触达", detail: "本场没有待触达提醒", tone: "gray" }
+              : { key: "none", label: "未开启提醒", detail: item.status === "draft_plan" ? "启用计划后可设置" : "当前仅可能有系统日历事件", tone: "gray" };
+        return <Card key={item.id}>
+          <button className="interview-list-main" onClick={() => openInterview(item)} aria-label={`查看 ${item.company || "待确认公司"} ${item.role || "待确认岗位"}`}>
+            <div className="row"><div><b>{item.company || "待确认公司"}</b><p>{item.role || "待确认岗位"}</p><small>{fmt(item.starts_at, item.timezone)}</small></div><Pill tone={item.status === "needs_review" ? "amber" : ["completed", "archived"].includes(item.status) ? "gray" : "green"}>{item.status === "needs_review" ? "待核对" : item.status === "completed" ? "待复盘" : item.status === "archived" ? "已归档" : item.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill></div>
+          </button>
+          <div className="interview-reminder-row">
+            <div><Pill tone={reminderState.tone}>{reminderState.label}</Pill><small>{reminderState.detail}</small></div>
+            {item.status === "planned" && reminderState.key === "active" && <button className="compact-control" onClick={() => { setSelected(item.id); setReminderPauseConfirm(true); }}>暂停</button>}
+            {item.status === "planned" && reminderState.key === "paused" && <button className="compact-control resume" onClick={() => resumeReminders(item.id)} disabled={busy}>{busy ? "处理中" : "恢复"}</button>}
+          </div>
+        </Card>;
+      })}
+      <Bottom active="interviews" nav={nav} />
+    </>}
 
     {view === "import" && <><Header title="导入面试通知" back={back} step="1 / 4" /><p className="muted">内容仅用于解析面试信息。你可以在“我的—来源文件”中随时删除原文件。</p>{retrySources.length > 0 && <><SectionTitle>恢复未完成的解析</SectionTitle>{retrySources.map((item) => <Card key={item.id} tone={item.status === "parse_failed" ? "amber" : "blue"}><div className="row"><div><b>{item.filename}</b><p>{item.status === "parse_failed" ? "上次解析失败，原始内容已保存" : "来源已保存，尚未完成解析"}</p></div><Pill tone={item.status === "parse_failed" ? "amber" : "blue"}>{item.status === "parse_failed" ? "可重试" : "待继续"}</Pill></div><Button kind="secondary" onClick={() => retrySource(item)}>使用此来源重试</Button></Card>)}</>}<label className="upload-box"><input type="file" accept="image/jpeg,image/png,image/webp,.pdf,.txt" onChange={(event) => upload(event.target.files?.[0])} /><span className="upload-icon">↑</span><b>{uploaded || "选择截图、PDF 或 TXT"}</b><small>最多 12 MB</small></label>{documentId && <div className="split-actions"><Button kind="secondary" onClick={() => openSource(documentId)}>预览文件</Button><Button kind="danger" onClick={removeUpload}>移除文件</Button></div>}<label className="field-label">或粘贴通知文本<textarea value={source} onChange={(event) => setSource(event.target.value)} rows={8} placeholder="粘贴 HR 发来的真实面试通知…" /></label>{error && <p className="error-text">{error}</p>}{!source.trim() && !documentId && <ActionHint>请先粘贴通知文本或选择文件，解析按钮才会启用。</ActionHint>}<div className="bottom-actions"><Button onClick={parse} disabled={busy || (!source.trim() && !documentId)} disabledReason="请先粘贴通知文本或选择文件">{busy ? "处理中…" : "开始解析"}</Button><Button kind="secondary" onClick={startManual} disabled={busy} disabledReason="正在处理上一项操作">跳过 AI，手工录入</Button>{process.env.NODE_ENV !== "production" && <Button kind="ghost" onClick={useSample}>填入测试文本</Button>}</div></>}
 
