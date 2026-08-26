@@ -45,8 +45,12 @@ test("pauses and resumes one interview without deleting tasks or changing ICS",a
   assert.match(client,/打开系统日历/);
   assert.match(client,/重新下载 ICS/);
   assert.match(client,/window\.location\.href = "calshow:"/);
+  assert.match(client,/window\.location\.href = "ical:\/\/"/);
+  assert.match(client,/intent:\/\/com\.android\.calendar\/time/);
   assert.match(client,/calendar\.google\.com\/calendar\/u\/0\/r/);
-  assert.match(client,/不能自动定位到这一条事件/);
+  assert.match(client,/无法自动定位到导入后的具体记录/);
+  assert.match(client,/active\.status === "planned" && <div className="calendar-management"/);
+  assert.match(client,/当前浏览器可能拦截外部应用/);
   assert.match(client,/任务、计划和面试记录不会删除/);
   assert.match(client,/interview-reminder-row/);
   assert.match(client,/提醒已暂停/);

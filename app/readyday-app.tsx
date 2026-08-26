@@ -230,6 +230,7 @@ export function ReadyDayApp() {
   const activeReminders = data?.reminders.filter((item) => item.status !== "cancelled" && data.interviews.find((interview) => interview.id === item.interview_id)?.status === "planned") || [];
   const interviewReminders = data?.reminders.filter((item) => item.interview_id === active?.id) || [];
   const readyDayReminders = interviewReminders.filter((item) => item.channel !== "ics");
+  const hasSystemCalendarEvent = interviewReminders.some((item) => item.channel === "ics");
   const remindersPaused = readyDayReminders.some((item) => item.status === "paused");
   const cancelledReminderCount = data?.reminders.filter((item) => item.status === "cancelled").length || 0;
   const checkDone = Boolean(active && data?.dayChecks?.[active.id]);
@@ -389,14 +390,18 @@ export function ReadyDayApp() {
     const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${interview?.company || "ReadyDay"}-面试.ics`; anchor.click(); URL.revokeObjectURL(url); notify("ICS 日历文件已下载");
   };
   const openSystemCalendar = () => {
-    const isAppleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-    if (isAppleMobile) {
+    const agent = navigator.userAgent;
+    const targetTime = active?.starts_at ? new Date(active.starts_at).getTime() : Date.now();
+    if (/iPhone|iPad|iPod/i.test(agent)) {
       window.location.href = "calshow:";
-      window.setTimeout(() => notify("如未自动打开，请从手机桌面进入日历"), 700);
-      return;
+    } else if (/Macintosh|Mac OS X/i.test(agent)) {
+      window.location.href = "ical://";
+    } else if (/Android/i.test(agent)) {
+      window.location.href = `intent://com.android.calendar/time/${targetTime}#Intent;scheme=content;package=com.android.calendar;end`;
+    } else {
+      window.open("https://calendar.google.com/calendar/u/0/r", "_blank", "noopener,noreferrer");
     }
-    window.open("https://calendar.google.com/calendar/u/0/r", "_blank", "noopener,noreferrer");
-    notify("已尝试打开日历，请查找对应的面试事件");
+    window.setTimeout(() => notify("如未唤起日历，当前浏览器可能拦截外部应用；请下载 ICS 或手动打开日历"), 700);
   };
   const openSource = async (sourceId: string) => {
     const response = await fetch(`/api/source?sourceId=${encodeURIComponent(sourceId)}`, { headers: { "x-readyday-session": sessionId } }); if (!response.ok) { notify("来源文件读取失败"); return; }
@@ -495,7 +500,7 @@ export function ReadyDayApp() {
       <Card><b>{fmt(active.starts_at, active.timezone)}–{fmt(active.ends_at, active.timezone).split(" ").at(-1)}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p><small>{timeZoneLabel(active.timezone)} · 信息与计划版本 V{active.current_version}</small></Card>
       <SectionTitle>提醒设置</SectionTitle>
       {!readyDayReminders.length ? <Card><b>没有启用 ReadyDay 提醒</b><p>当前没有应用内或网页通知。你仍可在系统日历中管理已导入的 ICS 事件。</p></Card> : remindersPaused ? <Card tone="amber"><div className="row"><div><b>这场面试的提醒已暂停</b><p>任务、计划和面试记录保持不变；改期后仍保持暂停，直到你主动恢复。</p></div><Pill tone="amber">已暂停</Pill></div><Button onClick={resumeReminders} disabled={busy}>{busy ? "正在恢复…" : "恢复这场面试的提醒"}</Button></Card> : <Card tone="blue"><div className="row"><div><b>ReadyDay 提醒进行中</b><p>{readyDayReminders.map((item) => item.channel === "browser" ? "网页通知" : "应用内提醒").join(" · ")}</p></div><Pill tone="green">已启用</Pill></div><Button kind="secondary" onClick={() => setReminderPauseConfirm(true)}>暂停这场面试的提醒</Button></Card>}
-      {interviewReminders.some((item) => item.channel === "ics") && <div className="calendar-management"><div><b>系统日历单独管理</b><p>ReadyDay 无法识别导入后的系统事件编号，因此只能打开日历，不能自动定位到这一条事件。</p></div><div className="calendar-management-actions"><button onClick={openSystemCalendar}>打开系统日历</button><button onClick={() => downloadICS(active.id)}>重新下载 ICS</button></div></div>}
+      {active.status === "planned" && <div className="calendar-management"><div><b>系统日历单独管理</b><p>{hasSystemCalendarEvent ? "已生成这场面试的 ICS；可以打开日历查找事件，但无法自动定位到导入后的具体记录。" : "尚未生成系统日历事件；可以先下载 ICS，再由手机日历导入。"}</p></div><div className="calendar-management-actions"><button onClick={openSystemCalendar}>打开系统日历</button><button onClick={() => downloadICS(active.id)}>{hasSystemCalendarEvent ? "重新下载 ICS" : "下载 ICS"}</button></div></div>}
       <SectionTitle>当前下一步</SectionTitle>
       <Card tone="green"><b>{active.status === "archived" ? "本场面试已归档" : active.status === "completed" ? "完成复盘并归档" : pendingTask?.title || "所有准备已完成"}</b><p>{active.status === "archived" ? "历史记录保持只读" : active.status === "completed" ? (reflection ? "复盘已保存，请确认偏好后归档" : "记录本场问题、回答与后续行动") : pendingTask ? fmt(pendingTask.due_at, active.timezone) : "可进入面试日模式"}</p>{pendingTask && active.status === "planned" && <Button onClick={() => toggleTask(active.id, pendingTask)}>标记完成</Button>}</Card>
       <SectionTitle>准备进度 <span>{tasks.filter((item) => item.status === "completed").length} / {tasks.filter((item) => item.status !== "cancelled").length}</span></SectionTitle>
