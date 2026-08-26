@@ -39,7 +39,9 @@ test("pauses and resumes one interview without deleting tasks or changing ICS",a
   ]);
   assert.match(client,/暂停这场面试的提醒/);
   assert.match(client,/恢复这场面试的提醒/);
-  assert.match(client,/系统日历提醒不会被远程关闭/);
+  assert.match(client,/系统日历需单独管理/);
+  assert.match(client,/已添加到手机日历的事件不受本次操作影响/);
+  assert.doesNotMatch(client,/系统日历提醒不会被远程关闭/);
   assert.match(client,/任务、计划和面试记录不会删除/);
   assert.match(client,/interview-reminder-row/);
   assert.match(client,/提醒已暂停/);
@@ -54,6 +56,7 @@ test("pauses and resumes one interview without deleting tasks or changing ICS",a
   assert.match(css,/\.rd-sheet-backdrop\{position:absolute;inset:0;z-index:40/);
   assert.match(css,/\.interview-reminder-row\{/);
   assert.match(css,/\.compact-control\.resume\{/);
+  assert.match(css,/\.compact-control\{position:relative;flex:none;min-width:auto;min-height:44px;padding:0 4px;border:0;background:transparent/);
 });
 
 test("analyzes an optional JD and maps explicit requirements into plan tasks",async()=>{
