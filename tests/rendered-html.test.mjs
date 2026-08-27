@@ -374,7 +374,7 @@ test("allows guests to enter without ChatGPT authentication",async()=>{
     readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
   ]);
   assert.match(client,/直接进入 ReadyDay/);
-  assert.match(client,/无需登录；未绑定前请勿清理浏览器数据，绑定手机号后可跨设备恢复/);
+  assert.match(client,/无需登录；建议进入后立即设置恢复码/);
   assert.doesNotMatch(client,/signin-with-chatgpt/);
   assert.doesNotMatch(client,/使用 ChatGPT 登录/);
   assert.doesNotMatch(server,/请先登录 ChatGPT/);
@@ -419,4 +419,52 @@ test("collects privacy-scoped product feedback with validation and deletion",asy
   assert.match(api,/DELETE FROM feedback WHERE user_id=\?/);
   assert.match(server,/CREATE TABLE IF NOT EXISTS feedback/);
   assert.match(schema,/export const feedback/);
+});
+
+test("supports recovery-code accounts without requiring phone SMS",async()=>{
+  const [client,recovery,auth,server,schema,migration]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/recovery/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/phone-auth.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+    readFile(new URL("../drizzle/0007_romantic_doctor_faustus.sql",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/恢复码与跨设备同步/); assert.match(client,/XXXX-XXXX-XXXX-XXXX-XXXX/);
+  assert.match(client,/为了保护账号，ReadyDay 之后不会再次显示完整恢复码/);
+  assert.match(recovery,/randomRecoveryCode/); assert.match(recovery,/secureHash\(`recovery:/);
+  assert.match(recovery,/recovery_attempt_failed/); assert.match(recovery,/UPDATE interviews SET user_id=/);
+  assert.match(auth,/readyday_account_session/); assert.match(auth,/HttpOnly; Secure; SameSite=Lax/);
+  assert.match(server,/CREATE TABLE IF NOT EXISTS recovery_identities/);
+  assert.match(schema,/recoveryIdentities/); assert.match(migration,/CREATE TABLE `recovery_identities`/);
+});
+
+test("enforces public-beta AI quotas and exposes remaining usage",async()=>{
+  const [client,server,schema,migration]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+    readFile(new URL("../drizzle/0007_romantic_doctor_faustus.sql",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/今日 AI 额度剩余/); assert.match(client,/手工录入不消耗额度/);
+  assert.match(server,/const userLimit = identity \? 12 : 6/); assert.match(server,/globalUsed/);
+  assert.match(server,/status='running'/); assert.match(server,/UPDATE ai_usage SET status='failed'/);
+  assert.match(schema,/aiUsage/); assert.match(migration,/CREATE TABLE `ai_usage`/);
+});
+
+test("requires explicit data-processing consent and exports user-owned data",async()=>{
+  const [client,api,server,upload,exportApi]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/export/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/我已阅读并同意数据处理说明/); assert.match(client,/阿里云百炼/);
+  assert.match(client,/act\("acceptPrivacy"/); assert.match(api,/privacy_consent_accepted/);
+  assert.match(server,/requirePrivacyConsent/); assert.match(upload,/requirePrivacyConsent/);
+  assert.match(upload,/30 \* 1024 \* 1024/); assert.match(upload,/最多 10 个文件或 30MB/);
+  assert.match(client,/导出我的数据/); assert.match(client,/隐私与数据说明/);
+  assert.match(exportApi,/WHERE user_id=\?/); assert.match(exportApi,/cache-control.*private, no-store/s);
+  assert.doesNotMatch(exportApi,/phone_hash|token_hash|code_hash/);
 });

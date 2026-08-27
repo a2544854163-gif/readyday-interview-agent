@@ -80,12 +80,17 @@ export async function POST(request: Request) {
       await env.DB.prepare("INSERT OR IGNORE INTO phone_identities VALUES (?,?,?,?)")
         .bind(targetUserId, hashedPhone, phone.slice(-4), now).run();
       if (user.id !== targetUserId) {
+        await env.DB.prepare(`INSERT OR IGNORE INTO recovery_identities (user_id,code_hash,code_hint,created_at,rotated_at)
+          SELECT ?,code_hash,code_hint,created_at,rotated_at FROM recovery_identities WHERE user_id=?`).bind(targetUserId, user.id).run();
         await env.DB.batch([
           env.DB.prepare("UPDATE interviews SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE source_documents SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE memories SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE feedback SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE audit_logs SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
+          env.DB.prepare("UPDATE ai_usage SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
+          env.DB.prepare("UPDATE auth_sessions SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
+          env.DB.prepare("DELETE FROM recovery_identities WHERE user_id=?").bind(user.id),
         ]);
       }
       await env.DB.prepare("UPDATE phone_challenges SET consumed_at=? WHERE id=?").bind(now, challengeId).run();
