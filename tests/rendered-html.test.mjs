@@ -25,7 +25,7 @@ test("includes real input, editable tasks, reminders and versioned backend actio
     readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
   ]);
   for(const action of ["parse","confirm","updateJD","updateTask","createTask","deleteTask","enablePlan","pauseReminders","resumeReminders","applyChange","completeInterview","saveReflection","saveMemories","deleteSource","deleteInterview","discardInterview"])assert.match(api,new RegExp(action));
-  for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","记忆与隐私"])assert.match(client,new RegExp(view));
+  for(const view of ["导入面试通知","核对面试信息","确认变更与新计划","面试复盘","提交体验反馈"])assert.match(client,new RegExp(view));
   assert.match(api,/input_image/); assert.match(api,/input_file/); assert.match(server,/DASHSCOPE_API_KEY/); assert.match(server,/qwen-vl-plus/); assert.match(server,/qwen-long/); assert.doesNotMatch(api,/星河科技/);
   assert.match(upload,/source_documents/); assert.match(upload,/UPLOADS\.put/); assert.match(calendar,/BEGIN:VCALENDAR/); assert.match(calendar,/VALARM/);
   assert.match(schema,/interviewVersions/); assert.match(schema,/planVersions/); assert.match(schema,/auditLogs/);
@@ -398,8 +398,25 @@ test("binds phone accounts with expiring OTPs, hashed sessions and guest-data mi
   assert.match(phoneApi,/UPDATE interviews SET user_id=\?/);
   assert.match(phoneApi,/UPDATE source_documents SET user_id=\?/);
   assert.match(phoneApi,/UPDATE memories SET user_id=\?/);
+  assert.match(phoneApi,/UPDATE feedback SET user_id=\?/);
   assert.match(server,/phoneSessionUser/);
   assert.match(schema,/phoneIdentities/);
   assert.match(schema,/authSessions/);
   assert.doesNotMatch(phoneApi,/123456/);
+});
+
+test("collects privacy-scoped product feedback with validation and deletion",async()=>{
+  const [client,api,server,schema]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/提交体验反馈/);
+  assert.match(client,/不会附带面试通知、JD 原文或上传文件/);
+  assert.match(api,/action === "submitFeedback"/);
+  assert.match(api,/message\.length < 5 \|\| message\.length > 1000/);
+  assert.match(api,/DELETE FROM feedback WHERE user_id=\?/);
+  assert.match(server,/CREATE TABLE IF NOT EXISTS feedback/);
+  assert.match(schema,/export const feedback/);
 });

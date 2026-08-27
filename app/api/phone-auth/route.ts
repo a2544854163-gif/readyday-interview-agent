@@ -84,6 +84,7 @@ export async function POST(request: Request) {
           env.DB.prepare("UPDATE interviews SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE source_documents SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE memories SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
+          env.DB.prepare("UPDATE feedback SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
           env.DB.prepare("UPDATE audit_logs SET user_id=? WHERE user_id=?").bind(targetUserId, user.id),
         ]);
       }

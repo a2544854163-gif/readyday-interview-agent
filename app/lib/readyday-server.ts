@@ -20,6 +20,7 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS phone_identities (user_id TEXT PRIMARY KEY, phone_hash TEXT NOT NULL UNIQUE, phone_last4 TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS phone_challenges (id TEXT PRIMARY KEY, phone_hash TEXT NOT NULL, code_hash TEXT NOT NULL, source_user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL, sent_at INTEGER NOT NULL, consumed_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, rating INTEGER NOT NULL, stage TEXT NOT NULL, message TEXT NOT NULL, contact TEXT, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_interviews_user_status ON interviews(user_id,status)`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_interview_order ON tasks(interview_id,order_index)`,
   `CREATE INDEX IF NOT EXISTS idx_reminders_interview ON reminders(interview_id)`,
@@ -27,6 +28,7 @@ const schema = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_jd_versions_interview_version ON job_description_versions(interview_id,version)`,
   `CREATE INDEX IF NOT EXISTS idx_phone_challenges_hash_sent ON phone_challenges(phone_hash,sent_at)`,
   `CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id,created_at)`,
 ];
 
 export async function ensureSchema() {

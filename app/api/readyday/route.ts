@@ -620,7 +620,25 @@ export async function POST(request: Request) {
 
     const id = String(body.interviewId || "");
     const owned = id ? await env.DB.prepare("SELECT * FROM interviews WHERE id=? AND user_id=?").bind(id, user.id).first<Row>() : null;
-    if (id && !owned && !["saveMemories", "deleteSource", "reset"].includes(action)) return Response.json({ error: "记录不存在" }, { status: 404 });
+    if (id && !owned && !["saveMemories", "deleteSource", "submitFeedback", "reset"].includes(action)) return Response.json({ error: "记录不存在" }, { status: 404 });
+
+    if (action === "submitFeedback") {
+      const rating = Number(body.rating);
+      const stage = String(body.stage || "").trim();
+      const message = String(body.message || "").trim();
+      const contact = String(body.contact || "").trim();
+      const allowedStages = ["first_use", "import_parse", "plan_reminder", "change_recovery", "overall"];
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) return Response.json({ error: "请选择 1–5 分体验评分" }, { status: 400 });
+      if (!allowedStages.includes(stage)) return Response.json({ error: "请选择最想反馈的使用阶段" }, { status: 400 });
+      if (message.length < 5 || message.length > 1000) return Response.json({ error: "反馈内容请填写 5–1000 个字符" }, { status: 400 });
+      if (contact.length > 120) return Response.json({ error: "联系方式最多 120 个字符" }, { status: 400 });
+      const last = await env.DB.prepare("SELECT created_at FROM feedback WHERE user_id=? ORDER BY created_at DESC LIMIT 1").bind(user.id).first<Row>();
+      if (last && Date.now() - Number(last.created_at) < 60_000) return Response.json({ error: "反馈已收到，请稍后再提交下一条" }, { status: 429 });
+      await env.DB.prepare("INSERT INTO feedback VALUES (?,?,?,?,?,?,?)")
+        .bind(crypto.randomUUID(), user.id, rating, stage, message, contact || null, Date.now()).run();
+      await audit(user.id, null, "feedback_submitted", { rating, stage, hasContact: Boolean(contact) });
+      return Response.json({ accepted: true, state: await state(request) });
+    }
 
     if (action === "confirm") {
       if (owned?.status !== "needs_review") return Response.json({ error: "这条面试信息已经确认，不能重复生成计划" }, { status: 400 });
@@ -934,6 +952,7 @@ export async function POST(request: Request) {
         env.DB.prepare("DELETE FROM source_documents WHERE user_id=?").bind(user.id),
         env.DB.prepare("DELETE FROM interviews WHERE user_id=?").bind(user.id),
         env.DB.prepare("DELETE FROM memories WHERE user_id=?").bind(user.id),
+        env.DB.prepare("DELETE FROM feedback WHERE user_id=?").bind(user.id),
         env.DB.prepare("DELETE FROM audit_logs WHERE user_id=?").bind(user.id),
       ]);
     } else {
