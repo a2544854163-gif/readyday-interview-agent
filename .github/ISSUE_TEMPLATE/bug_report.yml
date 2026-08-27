@@ -1,0 +1,42 @@
+name: 缺陷报告
+description: 报告可以稳定复现的功能或界面问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 请删除通知原文、手机号、会议链接和其他隐私信息后再提交。
+  - type: dropdown
+    id: flow
+    attributes:
+      label: 所在流程
+      options:
+        - 首次使用
+        - 导入与解析
+        - 信息核对
+        - 计划与提醒
+        - 改期与冲突
+        - 复盘与归档
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: 1. …\n2. …\n3. …
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果与实际结果
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 设备与浏览器
+      placeholder: iPhone 15 / iOS 19 / Safari
+    validations:
+      required: true

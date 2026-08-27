@@ -1,0 +1,23 @@
+name: 体验建议
+description: 从真实求职任务出发提出改进建议
+title: "[Idea] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 你当时想完成什么
+    validations:
+      required: true
+  - type: textarea
+    id: obstacle
+    attributes:
+      label: 当前哪里让你卡住
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 什么结果才算真正解决
+    validations:
+      required: true
