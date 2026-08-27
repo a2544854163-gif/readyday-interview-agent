@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { phoneSessionUser } from "./phone-auth";
+import { accountAuthStatus, phoneSessionUser } from "./phone-auth";
 
 export type Row = Record<string, string | number | null>;
 export type ReadyDayUser = { id: string; email: string; name: string; phoneLast4?: string };
@@ -21,6 +21,8 @@ const schema = [
   `CREATE TABLE IF NOT EXISTS phone_challenges (id TEXT PRIMARY KEY, phone_hash TEXT NOT NULL, code_hash TEXT NOT NULL, source_user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL, sent_at INTEGER NOT NULL, consumed_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS auth_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, rating INTEGER NOT NULL, stage TEXT NOT NULL, message TEXT NOT NULL, contact TEXT, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS recovery_identities (user_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL, created_at INTEGER NOT NULL, rotated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS ai_usage (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, finished_at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS idx_interviews_user_status ON interviews(user_id,status)`,
   `CREATE INDEX IF NOT EXISTS idx_tasks_interview_order ON tasks(interview_id,order_index)`,
   `CREATE INDEX IF NOT EXISTS idx_reminders_interview ON reminders(interview_id)`,
@@ -29,6 +31,9 @@ const schema = [
   `CREATE INDEX IF NOT EXISTS idx_phone_challenges_hash_sent ON phone_challenges(phone_hash,sent_at)`,
   `CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_feedback_user_created ON feedback(user_id,created_at)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_identities_hash ON recovery_identities(code_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_usage_user_created ON ai_usage(user_id,created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at)`,
 ];
 
 export async function ensureSchema() {
@@ -108,6 +113,11 @@ export async function audit(userId: string, interviewId: string | null, action: 
     .run();
 }
 
+export async function requirePrivacyConsent(userId: string) {
+  const consent = await env.DB.prepare("SELECT 1 ok FROM audit_logs WHERE user_id=? AND action='privacy_consent_accepted' LIMIT 1").bind(userId).first<Row>();
+  if (!consent) throw new Error("请先阅读并同意隐私与数据说明");
+}
+
 export function toBase64(buffer: ArrayBuffer) {
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -118,6 +128,8 @@ export function toBase64(buffer: ArrayBuffer) {
 }
 
 type ModelArgs = {
+  userId: string;
+  usageKind: "notice_parse" | "jd_analysis" | "plan_generation" | "reflection";
   instructions: string;
   content: Array<Record<string, unknown>>;
   schemaName: string;
@@ -342,16 +354,54 @@ export async function modelJSON(args: ModelArgs) {
   const call = status.provider === "bailian"
     ? (next: ModelArgs) => callBailianJSON(next, runtime.DASHSCOPE_API_KEY || runtime.OPENAI_API_KEY!)
     : (next: ModelArgs) => callOpenAIJSON(next, runtime.OPENAI_API_KEY!);
-  const first = await call(args);
+  const usageId = crypto.randomUUID();
+  const dayWindow = publicBetaDayWindow();
+  const identity = await env.DB.prepare("SELECT 1 ok FROM recovery_identities WHERE user_id=? UNION SELECT 1 ok FROM phone_identities WHERE user_id=? LIMIT 1").bind(args.userId, args.userId).first<Row>();
+  const userLimit = identity ? 12 : 6;
+  const used = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE user_id=? AND created_at>=?").bind(args.userId, dayWindow.start).first<Row>();
+  if (Number(used?.count || 0) >= userLimit) throw new Error(`今日 AI 解析额度已用完（${userLimit} 次），北京时间明日 00:00 自动恢复`);
+  const globalUsed = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE created_at>=?").bind(dayWindow.start).first<Row>();
+  if (Number(globalUsed?.count || 0) >= 500) throw new Error("今日公开 Beta 模型额度已达上限，请明日再试");
+  const running = await env.DB.prepare("SELECT 1 ok FROM ai_usage WHERE user_id=? AND status='running' AND created_at>? LIMIT 1").bind(args.userId, Date.now() - 120_000).first<Row>();
+  if (running) throw new Error("上一个 AI 任务仍在处理，请稍候后再试");
+  await env.DB.prepare("INSERT INTO ai_usage VALUES (?,?,?,?,?,NULL)").bind(usageId, args.userId, args.usageKind, "running", Date.now()).run();
   try {
-    return assertModelOutput(first, args.schema as JSONSchema);
-  } catch {
-    const repair = await call({
-      ...args,
-      instructions: `${args.instructions}\n上一次输出未通过结构校验。请重新生成完整结果，严格保留所有必填字段、字段类型和数组数量，不得附加 Schema 之外的字段。`,
-    });
-    return assertModelOutput(repair, args.schema as JSONSchema);
+    const first = await call(args);
+    try {
+      const result = assertModelOutput(first, args.schema as JSONSchema);
+      await env.DB.prepare("UPDATE ai_usage SET status='succeeded',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+      return result;
+    } catch {
+      const repair = await call({
+        ...args,
+        instructions: `${args.instructions}\n上一次输出未通过结构校验。请重新生成完整结果，严格保留所有必填字段、字段类型和数组数量，不得附加 Schema 之外的字段。`,
+      });
+      const result = assertModelOutput(repair, args.schema as JSONSchema);
+      await env.DB.prepare("UPDATE ai_usage SET status='succeeded',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+      return result;
+    }
+  } catch (error) {
+    await env.DB.prepare("UPDATE ai_usage SET status='failed',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+    throw error;
   }
+}
+
+export async function usageStatus(userId: string) {
+  const dayWindow = publicBetaDayWindow();
+  const identity = await env.DB.prepare("SELECT 1 ok FROM recovery_identities WHERE user_id=? UNION SELECT 1 ok FROM phone_identities WHERE user_id=? LIMIT 1").bind(userId, userId).first<Row>();
+  const limit = identity ? 12 : 6;
+  const used = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE user_id=? AND created_at>=?").bind(userId, dayWindow.start).first<Row>();
+  return { limit, used: Number(used?.count || 0), remaining: Math.max(0, limit - Number(used?.count || 0)), resetsAt: dayWindow.resetsAt };
+}
+
+export function publicBetaDayWindow() {
+  const day = 86_400_000; const chinaOffset = 8 * 3_600_000; const now = Date.now();
+  const start = Math.floor((now + chinaOffset) / day) * day - chinaOffset;
+  return { start, resetsAt: start + day };
+}
+
+export function publicBetaStatus() {
+  return { recoveryConfigured: accountAuthStatus().configured };
 }
 
 export function isoAt(base: string, deltaMinutes: number) {

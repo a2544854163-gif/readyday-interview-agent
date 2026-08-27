@@ -5,6 +5,7 @@
 - Node.js 22.13 或更高版本
 - 一个支持 Cloudflare Worker、D1 与 R2 的 Sites 项目
 - 阿里云百炼 API Key；仅在需要真实 AI 解析时配置
+- `READYDAY_AUTH_SECRET`；恢复码和账号会话必需
 - 阿里云短信配置；仅在需要手机号绑定时配置
 
 ## 2. 安装与验证

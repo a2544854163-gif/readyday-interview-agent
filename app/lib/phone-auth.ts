@@ -25,6 +25,16 @@ export function phoneAuthStatus() {
   };
 }
 
+export function accountAuthStatus() {
+  return { configured: Boolean(runtime().READYDAY_AUTH_SECRET) };
+}
+
+function authSecret() {
+  const secret = runtime().READYDAY_AUTH_SECRET;
+  if (!secret) throw new Error("账号恢复服务尚未配置");
+  return secret;
+}
+
 function requiredConfig() {
   if (!phoneAuthStatus().configured) throw new Error("手机号绑定尚未启用，请先配置阿里云短信服务");
   return runtime() as Required<Pick<SmsEnv,
@@ -51,7 +61,7 @@ function hex(bytes: Uint8Array) { return [...bytes].map((value) => value.toStrin
 function base64(bytes: Uint8Array) { return btoa(String.fromCharCode(...bytes)); }
 
 export async function secureHash(value: string) {
-  return hex(await hmac("SHA-256", requiredConfig().READYDAY_AUTH_SECRET, value));
+  return hex(await hmac("SHA-256", authSecret(), value));
 }
 
 export async function phoneHash(phone: string) { return secureHash(`phone:${phone}`); }
@@ -106,8 +116,8 @@ function cookieValue(request: Request, name: string) {
 }
 
 export async function phoneSessionUser(request: Request) {
-  if (!phoneAuthStatus().configured) return null;
-  const token = cookieValue(request, "readyday_phone_session");
+  if (!accountAuthStatus().configured) return null;
+  const token = cookieValue(request, "readyday_account_session") || cookieValue(request, "readyday_phone_session");
   if (!token) return null;
   const hashed = await sessionHash(token);
   const row = await env.DB.prepare(`SELECT users.id,users.email,users.name,phone_identities.phone_last4
@@ -120,5 +130,9 @@ export async function phoneSessionUser(request: Request) {
 }
 
 export function sessionCookie(token: string) {
-  return `readyday_phone_session=${token}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`;
+  return `readyday_account_session=${token}; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax`;
+}
+
+export function clearSessionCookie() {
+  return "readyday_account_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
 }
