@@ -481,6 +481,10 @@ test("records uploads transcribes and preserves round-scoped reflection audio",a
   assert.match(api,/transcribeReflectionAudio/); assert.match(api,/purpose='reflection_audio'/);
   assert.match(server,/qwen3-asr-flash/); assert.match(server,/type: "input_audio"/);
   assert.match(upload,/purpose === "reflection_audio"/); assert.match(upload,/sizeLimit = purpose === "reflection_audio" \? 10 : 12/);
+  assert.match(client,/使用 AI 分析本轮复盘（可选）/); assert.match(client,/useAI: useAIReflection/);
+  assert.match(client,/仅保存本轮复盘/); assert.match(client,/disabled={!data\?\.system\.aiConfigured \|\| busy}/);
+  assert.match(api,/const useAI = body\.useAI === true/); assert.match(api,/useAI \? await modelJSON/);
+  assert.match(api,/当前未连接复盘分析模型/); assert.match(api,/aiRequested: useAI/);
 });
 
 test("supports online details and reversible multi-round interview processes",async()=>{

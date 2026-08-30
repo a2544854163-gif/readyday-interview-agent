@@ -938,20 +938,22 @@ export async function POST(request: Request) {
       if (owned?.status !== "completed") return Response.json({ error: "请先完成面试，再记录复盘" }, { status: 400 });
       const notes = String(body.notes || "").trim();
       if (!notes) throw new Error("请先输入复盘内容");
-      const ai = await modelJSON({
+      const useAI = body.useAI === true;
+      if (useAI && !aiStatus().aiConfigured) return Response.json({ error: "当前未连接复盘分析模型，请关闭 AI 分析后保存" }, { status: 503 });
+      const ai = useAI ? await modelJSON({
         userId: user.id,
         usageKind: "reflection",
         instructions: "整理面试复盘，只基于用户笔记，输出简洁总结和下一步行动。",
         content: [{ type: "input_text", text: notes }],
         schemaName: "readyday_reflection",
         schema: { type: "object", additionalProperties: false, required: ["summary", "actions"], properties: { summary: { type: "string" }, actions: { type: "string" } } },
-      });
+      }) : null;
       const sentences = notes.split(/[。！？!?\n]/).map((item) => item.trim()).filter(Boolean);
       const summary = String(ai?.summary || sentences.slice(0, 2).join("；") || "已保存复盘");
       const actions = String(ai?.actions || sentences.find((item) => /补充|改进|准备|行动|下次/.test(item)) || "根据本次问题更新面试准备清单");
       await env.DB.prepare("DELETE FROM reflections WHERE interview_id=?").bind(id).run();
       await env.DB.prepare("INSERT INTO reflections VALUES (?,?,?,?,?,?)").bind(crypto.randomUUID(), id, notes, summary, actions, Date.now()).run();
-      await audit(user.id, id, "reflection_saved", { engine: ai ? aiStatus().provider : "local-summary" });
+      await audit(user.id, id, "reflection_saved", { engine: ai ? aiStatus().provider : "local-summary", aiRequested: useAI });
     } else if (action === "transcribeReflectionAudio") {
       if (!owned || !["completed", "archived"].includes(String(owned.status))) return Response.json({ error: "请先完成面试，再转写复盘录音" }, { status: 400 });
       const sourceId = String(body.sourceId || "");
