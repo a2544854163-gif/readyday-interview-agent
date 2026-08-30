@@ -217,7 +217,7 @@ test("closes terminal states and requires a confirmed change preview",async()=>{
   assert.match(api,/已完成或归档的面试只能查看历史，不能恢复/);
   assert.match(client,/确认以上任务与提醒并应用/);
   assert.match(client,/active\.status === "planned"/);
-  assert.match(client,/历史记录保持只读/);
+  assert.match(client,/上一轮记录仍可回溯/);
 });
 
 test("keeps cross-interview work isolated and shows global priority",async()=>{
@@ -311,7 +311,7 @@ test("backfills legacy versions and preserves entry navigation",async()=>{
   assert.match(server,/json_object/);
   assert.match(client,/const openInterview = \(item: Item\) => \{\s*setHistory/s);
   assert.match(client,/title=\{active\.company \|\| "待确认公司"\} back=\{back\}/);
-  assert.match(client,/active\.status === "completed" \? "完成复盘并归档" : pendingTask/);
+  assert.match(client,/active\.status === "completed" \? "复盘本轮，或直接进入下一轮" : pendingTask/);
 });
 
 test("keeps plan confirmation atomic and blocks empty plans",async()=>{
@@ -492,6 +492,7 @@ test("supports online details and reversible multi-round interview processes",as
     readFile(new URL("../drizzle/0008_noisy_kang.sql",import.meta.url),"utf8"),
   ]);
   assert.match(client,/round-timeline/); assert.match(client,/可回溯/); assert.match(client,/推进到下一轮面试/);
+  assert.match(client,/active\.status.*completed.*进入下一轮面试/s); assert.match(client,/尚未复盘也可以先创建下一轮/);
   assert.match(client,/会议平台（可选）/); assert.match(client,/会议号或会议链接/); assert.match(client,/填写一个即可/); assert.match(client,/提前 10 分钟入会/);
   assert.match(api,/action === "createNextRound"/); assert.match(api,/previous_round_reflection/);
   assert.match(api,/meeting_url.*meeting_code.*meeting_access/); assert.doesNotMatch(api,/!safeMeetingURL\(item\.meeting_url\).*missing\.push\("meeting_url"\)/);
