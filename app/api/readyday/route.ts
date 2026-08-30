@@ -897,6 +897,7 @@ export async function POST(request: Request) {
       await audit(user.id, id, "completion_undone", {});
     } else if (action === "archiveInterview") {
       if (owned?.status !== "completed") return Response.json({ error: "请先标记面试完成" }, { status: 400 });
+      if (body.explicitlyConfirmed !== true) return Response.json({ error: "归档必须由用户在已完成详情页明确确认" }, { status: 400 });
       await env.DB.batch([
         env.DB.prepare("UPDATE interviews SET status='archived',updated_at=? WHERE id=? AND user_id=?").bind(Date.now(), id, user.id),
         env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE interview_id=? AND status IN ('planned','due','ready','paused')").bind(id),

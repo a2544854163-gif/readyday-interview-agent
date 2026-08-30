@@ -494,6 +494,10 @@ test("supports online details and reversible multi-round interview processes",as
   assert.match(client,/round-timeline/); assert.match(client,/可回溯/); assert.match(client,/推进到下一轮面试/);
   assert.match(client,/active\.status.*completed.*进入下一轮面试/s); assert.match(client,/尚未复盘也可以先创建下一轮/);
   assert.match(client,/view === "reflection" && next === "memory" && !reflection/); assert.match(client,/本轮保持已完成；可直接进入下一轮/);
+  assert.equal((client.match(/act\("archiveInterview"/g)||[]).length,1); assert.match(client,/explicitlyConfirmed: true/);
+  assert.match(client,/保存偏好不会归档本轮/); assert.match(client,/不保存，返回已完成详情/);
+  assert.match(client,/保存长期偏好（不会归档）/);
+  assert.match(api,/归档必须由用户在已完成详情页明确确认/);
   assert.match(client,/会议平台（可选）/); assert.match(client,/会议号或会议链接/); assert.match(client,/填写一个即可/); assert.match(client,/提前 10 分钟入会/);
   assert.match(api,/action === "createNextRound"/); assert.match(api,/previous_round_reflection/);
   assert.match(api,/meeting_url.*meeting_code.*meeting_access/); assert.doesNotMatch(api,/!safeMeetingURL\(item\.meeting_url\).*missing\.push\("meeting_url"\)/);
