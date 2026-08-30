@@ -322,7 +322,12 @@ export function ReadyDayApp() {
   const remindersPaused = readyDayReminders.some((item) => item.status === "paused");
   const cancelledReminderCount = data?.reminders.filter((item) => item.status === "cancelled").length || 0;
   const checkDone = Boolean(active && data?.dayChecks?.[active.id]);
-  const go = (next: View) => { setHistory((items) => [...items, view]); setView(next); };
+  const go = (next: View) => {
+    if (view === "reflection" && next === "memory" && !reflection) {
+      setHistory(["interviews"]); setView("detail"); notify("已跳过复盘，本轮保持已完成；可直接进入下一轮"); return;
+    }
+    setHistory((items) => [...items, view]); setView(next);
+  };
   const back = () => { setView(history.at(-1) || "today"); setHistory((items) => items.slice(0, -1)); };
   const nav = (next: View) => { setHistory([]); setView(next); };
   const openInterview = (item: Item) => {
