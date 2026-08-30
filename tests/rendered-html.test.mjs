@@ -468,3 +468,32 @@ test("requires explicit data-processing consent and exports user-owned data",asy
   assert.match(exportApi,/WHERE user_id=\?/); assert.match(exportApi,/cache-control.*private, no-store/s);
   assert.doesNotMatch(exportApi,/phone_hash|token_hash|code_hash/);
 });
+
+test("records uploads transcribes and preserves round-scoped reflection audio",async()=>{
+  const [client,api,server,upload]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/upload/route.ts",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/getUserMedia/); assert.match(client,/new MediaRecorder/); assert.match(client,/暂停/);
+  assert.match(client,/accept="audio\/webm/); assert.match(client,/AI 转写到文字/); assert.match(client,/录音与本轮绑定/);
+  assert.match(api,/transcribeReflectionAudio/); assert.match(api,/purpose='reflection_audio'/);
+  assert.match(server,/qwen3-asr-flash/); assert.match(server,/type: "input_audio"/);
+  assert.match(upload,/purpose === "reflection_audio"/); assert.match(upload,/sizeLimit = purpose === "reflection_audio" \? 10 : 12/);
+});
+
+test("supports online details and reversible multi-round interview processes",async()=>{
+  const [client,api,server,schema,migration]=await Promise.all([
+    readFile(new URL("../app/readyday-app.tsx",import.meta.url),"utf8"),
+    readFile(new URL("../app/api/readyday/route.ts",import.meta.url),"utf8"),
+    readFile(new URL("../app/lib/readyday-server.ts",import.meta.url),"utf8"),
+    readFile(new URL("../db/schema.ts",import.meta.url),"utf8"),
+    readFile(new URL("../drizzle/0008_noisy_kang.sql",import.meta.url),"utf8"),
+  ]);
+  assert.match(client,/round-timeline/); assert.match(client,/可回溯/); assert.match(client,/推进到下一轮面试/);
+  assert.match(client,/会议平台（可选）/); assert.match(client,/会议号 \/ 入会码 \/ 密码/); assert.match(client,/提前 10 分钟入会/);
+  assert.match(api,/action === "createNextRound"/); assert.match(api,/previous_round_reflection/);
+  for(const field of ["process_id","round_index","round_name","meeting_platform","meeting_code"]){ assert.match(server,new RegExp(field)); assert.match(schema,new RegExp(field.replace(/_([a-z])/g,(_,c)=>c.toUpperCase()))); assert.match(migration,new RegExp(field)); }
+  assert.match(migration,/UPDATE `interviews` SET `process_id`=`id`/);
+});

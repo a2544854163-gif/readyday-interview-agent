@@ -57,6 +57,13 @@
       "when": 1787815345527,
       "tag": "0007_romantic_doctor_faustus",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1788106653440,
+      "tag": "0008_noisy_kang",
+      "breakpoints": true
     }
   ]
 }

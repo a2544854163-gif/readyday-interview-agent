@@ -6,7 +6,7 @@ export type ReadyDayUser = { id: string; email: string; name: string; phoneLast4
 
 const schema = [
   `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS interviews (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, company TEXT NOT NULL, role TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, arrival_at TEXT, timezone TEXT NOT NULL, mode TEXT NOT NULL, location TEXT, meeting_url TEXT, status TEXT NOT NULL, current_version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS interviews (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, company TEXT NOT NULL, role TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, arrival_at TEXT, timezone TEXT NOT NULL, mode TEXT NOT NULL, location TEXT, meeting_url TEXT, meeting_platform TEXT NOT NULL DEFAULT '', meeting_code TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, current_version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, process_id TEXT NOT NULL, round_index INTEGER NOT NULL DEFAULT 1, round_name TEXT NOT NULL DEFAULT '第一轮')`,
   `CREATE TABLE IF NOT EXISTS job_descriptions (interview_id TEXT PRIMARY KEY, raw_text TEXT NOT NULL, analysis TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS job_description_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, version INTEGER NOT NULL, raw_text TEXT NOT NULL, analysis TEXT NOT NULL, engine TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS interview_versions (id TEXT PRIMARY KEY, interview_id TEXT NOT NULL, version INTEGER NOT NULL, snapshot TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -38,6 +38,24 @@ const schema = [
 
 export async function ensureSchema() {
   await env.DB.batch(schema.map((sql) => env.DB.prepare(sql)));
+  const interviewColumns = (await env.DB.prepare("PRAGMA table_info(interviews)").all<Row>()).results;
+  if (!interviewColumns.some((column) => column.name === "process_id")) {
+    await env.DB.prepare("ALTER TABLE interviews ADD COLUMN process_id TEXT").run();
+  }
+  if (!interviewColumns.some((column) => column.name === "round_index")) {
+    await env.DB.prepare("ALTER TABLE interviews ADD COLUMN round_index INTEGER NOT NULL DEFAULT 1").run();
+  }
+  if (!interviewColumns.some((column) => column.name === "round_name")) {
+    await env.DB.prepare("ALTER TABLE interviews ADD COLUMN round_name TEXT NOT NULL DEFAULT '第一轮'").run();
+  }
+  if (!interviewColumns.some((column) => column.name === "meeting_platform")) {
+    await env.DB.prepare("ALTER TABLE interviews ADD COLUMN meeting_platform TEXT NOT NULL DEFAULT ''").run();
+  }
+  if (!interviewColumns.some((column) => column.name === "meeting_code")) {
+    await env.DB.prepare("ALTER TABLE interviews ADD COLUMN meeting_code TEXT NOT NULL DEFAULT ''").run();
+  }
+  await env.DB.prepare("UPDATE interviews SET process_id=id WHERE process_id IS NULL OR process_id=''").run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_interviews_process_round ON interviews(process_id,round_index)").run();
   const sourceColumns = (await env.DB.prepare("PRAGMA table_info(source_documents)").all<Row>()).results;
   if (!sourceColumns.some((column) => column.name === "purpose")) {
     await env.DB.prepare("ALTER TABLE source_documents ADD COLUMN purpose TEXT NOT NULL DEFAULT 'interview_notice'").run();
@@ -79,7 +97,9 @@ export async function ensureUser(request: Request) {
           'id',interviews.id,'company',interviews.company,'role',interviews.role,
           'starts_at',interviews.starts_at,'ends_at',interviews.ends_at,'arrival_at',interviews.arrival_at,
           'timezone',interviews.timezone,'mode',interviews.mode,'location',interviews.location,
-          'meeting_url',interviews.meeting_url,'status',interviews.status,'current_version',interviews.current_version
+          'meeting_url',interviews.meeting_url,'meeting_platform',interviews.meeting_platform,'meeting_code',interviews.meeting_code,
+          'process_id',interviews.process_id,'round_index',interviews.round_index,'round_name',interviews.round_name,
+          'status',interviews.status,'current_version',interviews.current_version
         ),'legacy_backfill',interviews.updated_at
       FROM interviews
       WHERE interviews.user_id=? AND interviews.status!='needs_review'
@@ -129,7 +149,7 @@ export function toBase64(buffer: ArrayBuffer) {
 
 type ModelArgs = {
   userId: string;
-  usageKind: "notice_parse" | "jd_analysis" | "plan_generation" | "reflection";
+  usageKind: "notice_parse" | "jd_analysis" | "plan_generation" | "reflection" | "audio_transcription";
   instructions: string;
   content: Array<Record<string, unknown>>;
   schemaName: string;
@@ -183,6 +203,7 @@ type RuntimeAIEnv = typeof env & {
   BAILIAN_MODEL?: string;
   BAILIAN_VISION_MODEL?: string;
   BAILIAN_DOCUMENT_MODEL?: string;
+  BAILIAN_ASR_MODEL?: string;
   OPENAI_API_KEY?: string;
   OPENAI_MODEL?: string;
 };
@@ -382,6 +403,54 @@ export async function modelJSON(args: ModelArgs) {
     }
   } catch (error) {
     await env.DB.prepare("UPDATE ai_usage SET status='failed',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+    throw error;
+  }
+}
+
+export async function transcribeAudio(userId: string, buffer: ArrayBuffer, contentType: string) {
+  const runtime = aiEnv();
+  const status = aiStatus();
+  if (!status.aiConfigured || status.provider !== "bailian" || !runtime.DASHSCOPE_API_KEY) {
+    throw new Error("录音转写需要先连接阿里云百炼");
+  }
+  if (!contentType.startsWith("audio/")) throw new Error("请选择有效的音频文件");
+  if (buffer.byteLength > 10 * 1024 * 1024) throw new Error("单段录音不能超过 10MB，请分段录制或压缩后上传");
+
+  const usageId = crypto.randomUUID();
+  const dayWindow = publicBetaDayWindow();
+  const identity = await env.DB.prepare("SELECT 1 ok FROM recovery_identities WHERE user_id=? UNION SELECT 1 ok FROM phone_identities WHERE user_id=? LIMIT 1").bind(userId, userId).first<Row>();
+  const userLimit = identity ? 12 : 6;
+  const used = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE user_id=? AND created_at>=?").bind(userId, dayWindow.start).first<Row>();
+  if (Number(used?.count || 0) >= userLimit) throw new Error(`今日 AI 额度已用完（${userLimit} 次），北京时间明日 00:00 自动恢复`);
+  const globalUsed = await env.DB.prepare("SELECT COUNT(*) count FROM ai_usage WHERE created_at>=?").bind(dayWindow.start).first<Row>();
+  if (Number(globalUsed?.count || 0) >= 500) throw new Error("今日公开 Beta 模型额度已达上限，请明日再试");
+  const running = await env.DB.prepare("SELECT 1 ok FROM ai_usage WHERE user_id=? AND status='running' AND created_at>? LIMIT 1").bind(userId, Date.now() - 120_000).first<Row>();
+  if (running) throw new Error("上一个 AI 任务仍在处理，请稍候后再试");
+  await env.DB.prepare("INSERT INTO ai_usage VALUES (?,?,?,?,?,NULL)").bind(usageId, userId, "audio_transcription", "running", Date.now()).run();
+
+  try {
+    const baseUrl = (runtime.BAILIAN_BASE_URL || "https://dashscope.aliyuncs.com/compatible-mode/v1").replace(/\/$/, "");
+    const audioData = `data:${contentType};base64,${toBase64(buffer)}`;
+    const response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      signal: AbortSignal.timeout(90_000),
+      headers: { "content-type": "application/json", authorization: `Bearer ${runtime.DASHSCOPE_API_KEY}` },
+      body: JSON.stringify({
+        model: runtime.BAILIAN_ASR_MODEL || "qwen3-asr-flash",
+        messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: audioData } }] }],
+        stream: false,
+        asr_options: { enable_itn: true },
+      }),
+    });
+    const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }>; error?: { message?: string } };
+    if (!response.ok) throw new Error(payload.error?.message || "录音转写暂时失败");
+    const transcript = String(payload.choices?.[0]?.message?.content || "").trim();
+    if (!transcript) throw new Error("没有识别到清晰语音，请检查录音后重试");
+    await env.DB.prepare("UPDATE ai_usage SET status='succeeded',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+    return transcript;
+  } catch (error) {
+    await env.DB.prepare("UPDATE ai_usage SET status='failed',finished_at=? WHERE id=?").bind(Date.now(), usageId).run();
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw new Error("录音转写超时，请缩短录音后重试");
     throw error;
   }
 }

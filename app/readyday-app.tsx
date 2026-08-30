@@ -1,3 +1,4 @@
+/* eslint-disable jsx-a11y/media-has-caption -- AI-generated editable transcription is presented beside uploaded recordings. */
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -54,7 +55,7 @@ const withTimeZone = (item: Item, timeZone: string) => {
   const startsAt = fromInputTime(wallTime, timeZone);
   return { ...item, timezone: timeZone, starts_at: startsAt, ends_at: isoAtClient(startsAt, 60), arrival_at: isoAtClient(startsAt, item.mode === "offline" ? -30 : -10) };
 };
-const fieldNames: Record<string, string> = { company: "公司", role: "岗位", starts_at: "开始时间", timezone: "时区", mode: "面试方式", location: "面试地点", meeting_url: "会议链接" };
+const fieldNames: Record<string, string> = { company: "公司", role: "岗位", starts_at: "开始时间", timezone: "时区", mode: "面试方式", location: "面试地点", meeting_url: "会议链接", meeting_platform: "会议平台", meeting_code: "会议号/入会码" };
 const modeLabel = (mode: string) => mode === "online" ? "线上" : mode === "offline" ? "线下" : "待确认";
 const friendlyRequestError = (reason: unknown, fallback = "服务暂时不可用，请稍后重试") => {
   const raw = reason instanceof Error ? reason.message : String(reason || "");
@@ -128,6 +129,11 @@ export function ReadyDayApp() {
   const [changePreview, setChangePreview] = useState<Item | null>(null);
   const [notes, setNotes] = useState("");
   const [recording, setRecording] = useState(false);
+  const [recordingPaused, setRecordingPaused] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [audioSourceId, setAudioSourceId] = useState("");
+  const [audioName, setAudioName] = useState("");
+  const [audioUrl, setAudioUrl] = useState("");
   const [memoryChoices, setMemoryChoices] = useState<Record<string, boolean>>({ reminder_offset: true, route_buffer: true });
   const [historyGlobal, setHistoryGlobal] = useState(false);
   const [phone, setPhone] = useState("");
@@ -147,7 +153,10 @@ export function ReadyDayApp() {
   const [recoveryCode, setRecoveryCode] = useState("");
   const [privacyAccepted, setPrivacyAccepted] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const recognitionRef = useRef<any>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
   const pauseDialogRef = useRef<HTMLElement | null>(null);
   const pauseTriggerRef = useRef<HTMLElement | null>(null);
   const headers = useMemo(() => ({ "content-type": "application/json", "x-readyday-session": sessionId }), [sessionId]);
@@ -224,6 +233,13 @@ export function ReadyDayApp() {
     setPrivacyAccepted(localStorage.getItem("readyday-privacy-v1") === "accepted");
     setSessionId(sid); load(sid).catch((reason) => setError(friendlyRequestError(reason, "暂时无法恢复面试进度，请稍后重试")));
   }, []);
+  useEffect(() => () => {
+    if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+  }, [audioUrl]);
   useEffect(() => {
     if (!reminderPauseConfirm) return;
     pauseTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -291,6 +307,9 @@ export function ReadyDayApp() {
   const reviewMissing = missingFields(reviewCandidate);
   const reviewConflicts = scheduleConflicts(reviewCandidate, data?.interviews || [], active?.id);
   const activeSources = data?.sources.filter((item) => item.interview_id === active?.id) || [];
+  const processRounds = useMemo(() => (data?.interviews || []).filter((item) => String(item.process_id || item.id) === String(active?.process_id || active?.id)).sort((a, b) => Number(a.round_index || 1) - Number(b.round_index || 1)), [data, active]);
+  const previousRound = processRounds.filter((item) => Number(item.round_index || 1) < Number(active?.round_index || 1)).at(-1);
+  const previousRoundReflection = data?.reflections.find((item) => item.interview_id === previousRound?.id);
   const retrySources = data?.sources.filter((item) => !item.interview_id && item.purpose !== "job_description" && ["uploaded", "processing", "parse_failed"].includes(item.status)) || [];
   const activeVersions = data?.interviewVersions.filter((item) => item.interview_id === active?.id && item.reason !== "parsed_draft").filter((item, index, items) => items.findIndex((candidate) => candidate.version === item.version) === index) || [];
   const historyInterview = historyGlobal ? null : active;
@@ -312,6 +331,9 @@ export function ReadyDayApp() {
     setSelected(item.id); setDraft(item.status === "needs_review" ? { ...item, job_description: storedJD?.raw_text || "" } : null); setParseMeta(null); setChangePreview(null); setConflictsAcknowledged(false); setReminderPauseConfirm(false);
     setJdDraft(item.status === "needs_review" ? String(storedJD?.raw_text || "") : ""); setJdDocumentId(""); setJdUploaded("");
     setNotes(String(data?.reflections.find((entry) => entry.interview_id === item.id)?.notes || ""));
+    const savedAudio = data?.sources.find((entry) => entry.interview_id === item.id && entry.purpose === "reflection_audio");
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(""); setAudioSourceId(String(savedAudio?.id || "")); setAudioName(String(savedAudio?.filename || "")); setRecordingSeconds(0); setRecording(false); setRecordingPaused(false);
     setMemoryChoices({ reminder_offset: true, route_buffer: true });
     const savedChannels = data?.reminders.filter((entry) => entry.interview_id === item.id).map((entry) => String(entry.channel)) || [];
     setChannels(savedChannels.length ? [...new Set(savedChannels)] : ["in_app", "ics"]);
@@ -480,12 +502,80 @@ export function ReadyDayApp() {
     if (!active) return; const url = active.mode === "online" ? (safeMeetingURL(active.meeting_url) ? active.meeting_url : "") : active.location ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(active.location)}` : "";
     if (!url) { notify("还没有可打开的链接或地址"); return; } window.open(url, "_blank", "noopener,noreferrer");
   };
-  const startVoice = () => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition; if (!SpeechRecognition) { notify("当前浏览器不支持语音转文字，请手动输入"); return; }
-    if (recording) { recognitionRef.current?.stop(); setRecording(false); return; }
-    const recognition = new SpeechRecognition(); recognition.lang = "zh-CN"; recognition.continuous = true; recognition.interimResults = false;
-    recognition.onresult = (event: any) => setNotes((value) => `${value}${value ? "\n" : ""}${Array.from(event.results).map((result: any) => result[0].transcript).join("")}`);
-    recognition.onend = () => setRecording(false); recognition.onerror = () => { setRecording(false); notify("语音识别中断，请检查麦克风权限"); }; recognitionRef.current = recognition; recognition.start(); setRecording(true);
+  const clearRecordingTimer = () => { if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current); recordingTimerRef.current = null; };
+  const stopRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    clearRecordingTimer(); setRecording(false); setRecordingPaused(false);
+  };
+  const uploadReflectionAudio = async (file?: File) => {
+    if (!file || !active) return;
+    if (file.size > 10 * 1024 * 1024) { notify("单段录音不能超过 10MB"); return; }
+    setBusy(true); setError("");
+    const form = new FormData(); form.append("file", file); form.append("purpose", "reflection_audio"); form.append("interviewId", active.id);
+    try {
+      const response = await fetch("/api/upload", { method: "POST", headers: { "x-readyday-session": sessionId }, body: form });
+      const json = await readApiJSON(response, "录音上传失败，请稍后重试");
+      if (audioSourceId && audioSourceId !== json.documentId) await deleteSourceById(audioSourceId);
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      setAudioSourceId(String(json.documentId)); setAudioName(String(json.filename)); setAudioUrl(URL.createObjectURL(file));
+      await load(); notify("录音已保存，可以开始 AI 转写");
+    } catch (reason: any) { const message = friendlyRequestError(reason, "录音上传失败"); setError(message); notify(message); }
+    finally { setBusy(false); }
+  };
+  const startRecording = async () => {
+    if (!active) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") { notify("当前浏览器不支持录音，请使用上传录音"); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, preferred ? { mimeType: preferred } : undefined);
+      mediaStreamRef.current = stream; mediaRecorderRef.current = recorder; audioChunksRef.current = [];
+      recorder.ondataavailable = (event) => { if (event.data.size) audioChunksRef.current.push(event.data); };
+      recorder.onerror = () => { stopRecording(); notify("录音中断，请检查麦克风权限"); };
+      recorder.onstop = () => {
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop()); mediaStreamRef.current = null;
+        const mimeType = recorder.mimeType || "audio/webm";
+        const blob = new Blob(audioChunksRef.current, { type: mimeType }); audioChunksRef.current = [];
+        if (blob.size) void uploadReflectionAudio(new File([blob], `面试复盘口述-${Date.now()}.${mimeType.includes("ogg") ? "ogg" : "webm"}`, { type: mimeType }));
+      };
+      recorder.start(1000); setRecording(true); setRecordingPaused(false); setRecordingSeconds(0);
+      recordingTimerRef.current = window.setInterval(() => setRecordingSeconds((seconds) => { if (seconds >= 299) { window.setTimeout(stopRecording, 0); return 300; } return seconds + 1; }), 1000);
+    } catch (reason: any) {
+      const denied = reason?.name === "NotAllowedError" || reason?.name === "SecurityError";
+      notify(denied ? "没有获得麦克风权限；可以在浏览器设置中开启，或直接上传录音" : "无法启动录音，请改用上传录音");
+    }
+  };
+  const toggleRecordingPause = () => {
+    const recorder = mediaRecorderRef.current; if (!recorder || !recording) return;
+    if (recorder.state === "recording") { recorder.pause(); setRecordingPaused(true); clearRecordingTimer(); }
+    else if (recorder.state === "paused") { recorder.resume(); setRecordingPaused(false); recordingTimerRef.current = window.setInterval(() => setRecordingSeconds((seconds) => { if (seconds >= 299) { window.setTimeout(stopRecording, 0); return 300; } return seconds + 1; }), 1000); }
+  };
+  const loadAudioPreview = async () => {
+    if (!audioSourceId) return;
+    const response = await fetch(`/api/source?sourceId=${encodeURIComponent(audioSourceId)}`, { headers: { "x-readyday-session": sessionId } });
+    if (!response.ok) { notify("录音读取失败"); return; }
+    if (audioUrl) URL.revokeObjectURL(audioUrl); setAudioUrl(URL.createObjectURL(await response.blob()));
+  };
+  const removeReflectionAudio = async () => {
+    stopRecording();
+    try { if (audioSourceId) await deleteSourceById(audioSourceId); if (audioUrl) URL.revokeObjectURL(audioUrl); setAudioSourceId(""); setAudioName(""); setAudioUrl(""); setRecordingSeconds(0); await load(); notify("复盘录音已删除"); }
+    catch (reason: any) { notify(friendlyRequestError(reason, "录音删除失败")); }
+  };
+  const transcribeReflectionRecording = async () => {
+    if (!active || !audioSourceId) return;
+    try { const json = await act("transcribeReflectionAudio", { interviewId: active.id, sourceId: audioSourceId }); setNotes((value) => value.trim() ? `${value.trim()}\n\n【录音转写】\n${json.transcript}` : String(json.transcript)); notify("录音已转写，请核对文字后生成复盘"); }
+    catch {}
+  };
+  const createNextRound = async () => {
+    if (!active) return;
+    try {
+      const json = await act("createNextRound", { interviewId: active.id });
+      const next = json.state?.interviews?.find((item: Item) => item.id === json.interviewId);
+      if (!next) throw new Error("下一轮记录创建失败");
+      setSelected(next.id); setDraft({ ...next }); setParseMeta(null); setNotes(""); setAudioSourceId(""); setAudioName(""); if (audioUrl) URL.revokeObjectURL(audioUrl); setAudioUrl("");
+      setHistory(["interviews"]); setView("review"); notify(json.reused ? "已打开现有下一轮" : "下一轮已创建，请补充时间与面试方式");
+    } catch (reason: any) { notify(friendlyRequestError(reason, "下一轮创建失败")); }
   };
   const countdown = useMemo(() => {
     if (!active?.starts_at) return "--:--:--"; const target = new Date(active.arrival_at || active.starts_at).getTime(); const seconds = Math.max(0, Math.floor((target - now) / 1000));
@@ -494,7 +584,7 @@ export function ReadyDayApp() {
   const countdownExpired = Boolean(active?.starts_at && new Date(active.arrival_at || active.starts_at).getTime() <= now);
 
   if (!data && !error) return <main className="loading-stage"><div className="loading-orbit">AI</div><p>正在恢复你的面试进度…</p></main>;
-  if (!entered) return <main className="landing"><section><Pill>ReadyDay · Public Beta</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 恢复码同步</b><span>{data?.user.recoveryBound ? `已设置恢复码 · 尾号 ${data.user.recoveryHint}` : "无需手机号，设置恢复码后可跨设备找回"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<label className="landing-consent"><input type="checkbox" checked={privacyAccepted} onChange={(event) => { setPrivacyAccepted(event.target.checked); if (event.target.checked) localStorage.setItem("readyday-privacy-v1", "accepted"); else localStorage.removeItem("readyday-privacy-v1"); }} /><span>我已阅读并同意数据处理说明，知道通知与 JD 会发送给阿里云百炼进行解析。</span></label><button className="landing-policy-link" onClick={() => { setEntered(true); setView("privacy-policy"); }}>查看隐私与数据说明</button><Button onClick={async () => { if (!privacyAccepted) { notify("请先阅读并同意数据处理说明"); return; } if (!data) { try { await load(); } catch { return; } } try { await act("acceptPrivacy", { version: "public-beta-v1-2026-08-27" }); } catch { return; } setEntered(true); }} disabled={!privacyAccepted} disabledReason="请先阅读并同意数据处理说明">直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；建议进入后立即设置恢复码，避免清理浏览器数据后无法找回。</p></section></main>;
+  if (!entered) return <main className="landing"><section><Pill>ReadyDay · Public Beta</Pill><h1>让每一场面试，<br />从通知开始就准备好。</h1><p>导入真实截图、PDF 或文本，核对解析结果，生成动态计划，并完成提醒、改期与复盘。</p><div className="landing-points"><Card tone="green"><b>01 真实输入</b><span>不同通知产生不同结果</span></Card><Card tone="green"><b>02 人工确认</b><span>信息不完整不能生成计划</span></Card><Card tone="green"><b>03 恢复码同步</b><span>{data?.user.recoveryBound ? `已设置恢复码 · 尾号 ${data.user.recoveryHint}` : "无需手机号，设置恢复码后可跨设备找回"}</span></Card></div>{error && !data && <p className="error-text">{error}</p>}<label className="landing-consent"><input type="checkbox" checked={privacyAccepted} onChange={(event) => { setPrivacyAccepted(event.target.checked); if (event.target.checked) localStorage.setItem("readyday-privacy-v1", "accepted"); else localStorage.removeItem("readyday-privacy-v1"); }} /><span>我已阅读并同意数据处理说明，知道在使用 AI 功能时，通知、JD 或复盘录音会发送给阿里云百炼进行解析或转写。</span></label><button className="landing-policy-link" onClick={() => { setEntered(true); setView("privacy-policy"); }}>查看隐私与数据说明</button><Button onClick={async () => { if (!privacyAccepted) { notify("请先阅读并同意数据处理说明"); return; } if (!data) { try { await load(); } catch { return; } } try { await act("acceptPrivacy", { version: "public-beta-v1-2026-08-31" }); } catch { return; } setEntered(true); }} disabled={!privacyAccepted} disabledReason="请先阅读并同意数据处理说明">直接进入 ReadyDay</Button><p className="landing-account-note">无需登录；建议进入后立即设置恢复码，避免清理浏览器数据后无法找回。</p></section></main>;
 
   const hasInterviews = Boolean(data?.interviews.length);
   const changeMissing = missingFields(change);
@@ -536,7 +626,7 @@ export function ReadyDayApp() {
               : { key: "none", label: "未开启提醒", detail: item.status === "draft_plan" ? "启用计划后可设置" : "ReadyDay 当前不会主动触达", tone: "gray" };
         return <Card key={item.id}>
           <button className="interview-list-main" onClick={() => openInterview(item)} aria-label={`查看 ${item.company || "待确认公司"} ${item.role || "待确认岗位"}`}>
-            <div className="row"><div><b>{item.company || "待确认公司"}</b><p>{item.role || "待确认岗位"}</p><small>{fmt(item.starts_at, item.timezone)}</small></div><Pill tone={item.status === "needs_review" ? "amber" : ["completed", "archived"].includes(item.status) ? "gray" : "green"}>{item.status === "needs_review" ? "待核对" : item.status === "completed" ? "待复盘" : item.status === "archived" ? "已归档" : item.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill></div>
+            <div className="row"><div><b>{item.company || "待确认公司"}</b><p>{item.role || "待确认岗位"} · {item.round_name || `第${item.round_index || 1}轮`}</p><small>{fmt(item.starts_at, item.timezone)}</small></div><Pill tone={item.status === "needs_review" ? "amber" : ["completed", "archived"].includes(item.status) ? "gray" : "green"}>{item.status === "needs_review" ? "待核对" : item.status === "completed" ? "待复盘" : item.status === "archived" ? "已归档" : item.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill></div>
           </button>
           <div className="interview-reminder-row">
             <div><Pill tone={reminderState.tone}>{reminderState.label}</Pill><small>{reminderState.detail}</small></div>
@@ -552,9 +642,10 @@ export function ReadyDayApp() {
 
     {view === "parsing" && <><Header title="正在解析通知" step="1 / 4" /><div className="center-state"><div className="loading-orbit">AI</div><h2>正在读取你的内容</h2><p>识别文字、时间、方式、地点和会议链接</p></div><Card tone="green">✓ 来源已保存</Card><Card tone="blue">● 正在结构化字段</Card></>}
 
-    {view === "review" && active && reviewCandidate && <><Header title="核对面试信息" back={back} step="2 / 4" /><div className="row"><Pill tone={reviewMissing.length ? "amber" : "green"}>{reviewMissing.length ? `还需确认 ${reviewMissing.length} 项` : "必填信息已完整"}</Pill><small>{data?.system.model}</small></div>{reviewMissing.length > 0 && <Card tone="amber"><b>不能生成计划</b><p>请补充：{reviewMissing.map((item) => fieldNames[item]).join("、")}</p></Card>}
+    {view === "review" && active && reviewCandidate && <><Header title="核对面试信息" back={back} step="2 / 4" /><div className="row"><Pill tone={reviewMissing.length ? "amber" : "green"}>{reviewMissing.length ? `还需确认 ${reviewMissing.length} 项` : "必填信息已完整"}</Pill><small>{data?.system.model}</small></div>{Number(reviewCandidate.round_index || 1) > 1 && <><Card tone="violet"><b>同一求职进程 · 第 {reviewCandidate.round_index} 轮</b><p>公司、岗位与 JD 已从上一轮继承；时间、方式、任务和提醒将作为新一轮独立保存。</p></Card><Field label="本轮名称" value={String(reviewCandidate.round_name || "")} onChange={(value) => setDraft({ ...reviewCandidate, round_name: value })} /></>}{reviewMissing.length > 0 && <Card tone="amber"><b>不能生成计划</b><p>请补充：{reviewMissing.map((item) => fieldNames[item]).join("、")}</p></Card>}
       <Field label="公司" value={reviewCandidate.company} onChange={(value) => setDraft({ ...reviewCandidate, company: value })} confidence={reviewMeta?.confidence?.company} evidence={reviewMeta?.evidence?.company} warn={reviewMissing.includes("company")} /><Field label="岗位" value={reviewCandidate.role} onChange={(value) => setDraft({ ...reviewCandidate, role: value })} confidence={reviewMeta?.confidence?.role} evidence={reviewMeta?.evidence?.role} warn={reviewMissing.includes("role")} /><SelectField label="面试时区" value={reviewCandidate.timezone || defaultTimeZone} onChange={(value) => setDraft(withTimeZone(reviewCandidate, value))} options={timeZoneOptions(reviewCandidate.timezone)} warn={reviewMissing.includes("timezone")} /><DateField label="开始时间" value={reviewCandidate.starts_at} timezone={reviewCandidate.timezone} onChange={(value) => setDraft({ ...reviewCandidate, starts_at: value, ends_at: isoAtClient(value, 60), arrival_at: isoAtClient(value, reviewCandidate.mode === "offline" ? -30 : -10) })} evidence={reviewMeta?.evidence?.starts_at} warn={reviewMissing.includes("starts_at")} />
       <SelectField label="面试方式" value={reviewCandidate.mode} onChange={(value) => setDraft({ ...reviewCandidate, mode: value, location: value === "online" ? "" : reviewCandidate.location, meeting_url: value === "offline" ? "" : reviewCandidate.meeting_url, arrival_at: reviewCandidate.starts_at ? new Date(new Date(reviewCandidate.starts_at).getTime() - (value === "offline" ? 30 : 10) * 60000).toISOString() : "" })} options={[{ value: "online", label: "线上" }, { value: "offline", label: "线下" }, { value: "unknown", label: "待确认" }]} evidence={reviewMeta?.evidence?.mode} warn={reviewMissing.includes("mode")} /><Field label={reviewCandidate.mode === "online" ? "会议链接" : reviewCandidate.mode === "offline" ? "面试地点" : "地点或会议链接"} value={reviewCandidate.mode === "online" ? reviewCandidate.meeting_url : reviewCandidate.location} onChange={(value) => setDraft({ ...reviewCandidate, [reviewCandidate.mode === "online" ? "meeting_url" : "location"]: value })} confidence={reviewMeta?.confidence?.location_or_link} evidence={reviewMeta?.evidence?.location_or_link} warn={reviewMissing.includes(reviewCandidate.mode === "online" ? "meeting_url" : "location")} />
+      {reviewCandidate.mode === "online" && <><Field label="会议平台（可选）" value={reviewCandidate.meeting_platform || ""} onChange={(value) => setDraft({ ...reviewCandidate, meeting_platform: value })} /><Field label="会议号 / 入会码 / 密码（可选）" value={reviewCandidate.meeting_code || ""} onChange={(value) => setDraft({ ...reviewCandidate, meeting_code: value })} /><Card tone="blue"><b>线上面试准备</b><p>系统按所选时区显示时间，默认提前 10 分钟入会，并在面试日提醒检查摄像头、麦克风、网络与备用设备。</p></Card></>}
       <SectionTitle>岗位 JD（可选）</SectionTitle><p className="muted">上传 JD 截图、PDF、TXT 或粘贴正文。AI 会读取原文件、提取带证据的要求，再生成案例、材料和表达任务。</p><label className="upload-box compact"><input type="file" accept="image/jpeg,image/png,image/webp,.pdf,.txt" onChange={(event) => uploadJD(event.target.files?.[0])} /><span className="upload-icon">↑</span><b>{jdUploaded || "选择 JD 截图、PDF 或 TXT"}</b><small>最多 12 MB · 由 AI 解析</small></label>{jdDocumentId && <div className="split-actions"><Button kind="secondary" onClick={() => openSource(jdDocumentId)}>预览 JD 文件</Button><Button kind="danger" onClick={removeJDUpload}>移除文件</Button></div>}<label className="field-label">或粘贴岗位正文<textarea rows={7} maxLength={12000} value={jdDraft} onChange={(event) => setJdDraft(event.target.value)} placeholder="粘贴岗位职责、任职要求、加分项…" /></label><small className="muted">{jdDraft.length} / 12000</small>
       <SectionTitle>原始来源</SectionTitle>{activeSources.map((item) => <Card key={item.id} tone="blue"><b>{item.filename}</b>{item.content_type === "text/plain" && <pre className="source-copy">{item.source_text}</pre>}{item.has_file === 1 && <Button kind="secondary" onClick={() => openSource(item.id)}>打开原文件对照</Button>}</Card>)}{reviewConflicts.length > 0 && <Card tone="red"><b>发现时间冲突</b>{reviewConflicts.map((item) => <p key={item.id}>{item.severity === "direct" ? "时间重叠" : "到场缓冲重叠"}：{item.company} · {item.role}<br />{fmt(item.starts_at, item.timezone)}</p>)}<label className="confirm-check"><input type="checkbox" checked={conflictsAcknowledged} onChange={(event) => setConflictsAcknowledged(event.target.checked)} />我已核对冲突，仍要继续生成计划</label></Card>}{reviewMissing.length > 0 && <ActionHint>补全上方高亮字段后，才会生成准备计划。</ActionHint>}<div className="bottom-actions"><Button onClick={confirm} disabled={busy || reviewMissing.length > 0 || (reviewConflicts.length > 0 && !conflictsAcknowledged)} disabledReason={reviewMissing.length ? `请补全：${reviewMissing.map((item) => fieldNames[item]).join("、")}` : reviewConflicts.length && !conflictsAcknowledged ? "请先确认时间冲突" : "正在生成计划"}>{reviewMissing.length ? `还需确认 ${reviewMissing.length} 项` : reviewConflicts.length && !conflictsAcknowledged ? "确认时间冲突后继续" : busy ? "正在生成计划…" : "确认并生成动态计划"}</Button><Button kind="danger" onClick={discardActive}>放弃这条记录</Button></div></>}
 
@@ -566,7 +657,9 @@ export function ReadyDayApp() {
       <Header title={active.company || "待确认公司"} back={back} action={active.status === "planned" ? "更新信息" : undefined} onAction={() => { setChange({ ...active }); setChangePreview(null); setConflictsAcknowledged(false); go("change"); }} />
       <Pill tone={["completed", "archived"].includes(active.status) ? "gray" : "green"}>{active.status === "completed" ? "待复盘" : active.status === "archived" ? "已归档" : active.status === "draft_plan" ? "计划草稿" : "准备中"}</Pill>
       <h1 className="role-title">{active.role}</h1>
-      <Card><b>{fmt(active.starts_at, active.timezone)}–{fmt(active.ends_at, active.timezone).split(" ").at(-1)}</b><p>{active.mode === "online" ? active.meeting_url : active.location}</p><small>{timeZoneLabel(active.timezone)} · 信息与计划版本 V{active.current_version}</small></Card>
+      <div className="round-timeline" aria-label="面试轮次时间线">{processRounds.map((round) => <button key={round.id} className={round.id === active.id ? "active" : ""} onClick={() => openInterview(round)}><span>{round.round_name || `第${round.round_index || 1}轮`}</span><small>{round.id === active.id ? "当前查看" : ["completed", "archived"].includes(round.status) ? "可回溯" : "进行中"}</small></button>)}</div>
+      {previousRoundReflection && <Card tone="violet"><b>上一轮复盘已进入本轮准备依据</b><p>{previousRoundReflection.summary}</p><small>{previousRoundReflection.actions}</small></Card>}
+      <Card><b>{fmt(active.starts_at, active.timezone)}–{fmt(active.ends_at, active.timezone).split(" ").at(-1)}</b><p>{active.mode === "online" ? [active.meeting_platform, active.meeting_url].filter(Boolean).join(" · ") : active.location}</p>{active.mode === "online" && active.meeting_code && <p>会议号 / 入会信息：{active.meeting_code}</p>}<small>{timeZoneLabel(active.timezone)} · {active.mode === "online" ? "建议提前 10 分钟入会" : "建议提前 30 分钟到达"} · 信息与计划版本 V{active.current_version}</small></Card>
       <SectionTitle>提醒设置</SectionTitle>
       {!readyDayReminders.length ? <Card><b>没有启用 ReadyDay 提醒</b><p>当前没有应用内或网页通知。你仍可在系统日历中管理已导入的 ICS 事件。</p></Card> : remindersPaused ? <Card tone="amber"><div className="row"><div><b>这场面试的提醒已暂停</b><p>任务、计划和面试记录保持不变；改期后仍保持暂停，直到你主动恢复。</p></div><Pill tone="amber">已暂停</Pill></div><Button onClick={resumeReminders} disabled={busy}>{busy ? "正在恢复…" : "恢复这场面试的提醒"}</Button></Card> : <Card tone="blue"><div className="row"><div><b>ReadyDay 提醒进行中</b><p>{readyDayReminders.map((item) => item.channel === "browser" ? "网页通知" : "应用内提醒").join(" · ")}</p></div><Pill tone="green">已启用</Pill></div><Button kind="secondary" onClick={() => setReminderPauseConfirm(true)}>暂停这场面试的提醒</Button></Card>}
       {active.status === "planned" && <div className="calendar-management"><div><b>系统日历单独管理</b><p>{hasSystemCalendarEvent ? "已生成这场面试的 ICS；可以打开日历查找事件，但无法自动定位到导入后的具体记录。" : "尚未生成系统日历事件；可以先下载 ICS，再由手机日历导入。"}</p></div><div className="calendar-management-actions"><button onClick={openSystemCalendar}>打开系统日历</button><button onClick={() => downloadICS(active.id)}>{hasSystemCalendarEvent ? "重新下载 ICS" : "下载 ICS"}</button></div></div>}
@@ -591,7 +684,7 @@ export function ReadyDayApp() {
 
     {view === "impact" && active && change && changePreview && <><Header title="确认变更与新计划" back={back} /><Pill tone="blue">{[timeChanged, timezoneChanged, modeChanged, locationChanged].filter(Boolean).length} 项信息变化 · 将创建 V{changePreview.version}</Pill>{(timeChanged || timezoneChanged) && <Card tone="blue"><b>时间与时区</b><p>{fmt(active.starts_at, active.timezone)} · {timeZoneLabel(active.timezone)}<br />→ {fmt(change.starts_at, change.timezone)} · {timeZoneLabel(change.timezone)}</p></Card>}{modeChanged && <Card tone="blue"><b>方式</b><p>{modeLabel(active.mode)} → {modeLabel(change.mode)}</p></Card>}{locationChanged && <Card tone="blue"><b>{change.mode === "online" ? "会议链接" : "面试地点"}</b><p>{change.mode === "online" ? change.meeting_url : change.location}</p></Card>}<SectionTitle>变更影响摘要</SectionTitle><div className="impact-grid"><Card tone="violet"><b>{changePreview.impactSummary?.rescheduledTaskCount || 0} 项</b><p>待办截止时间重算</p></Card><Card tone="green"><b>{changePreview.impactSummary?.completedPreservedCount || 0} 项</b><p>已完成任务保留</p></Card><Card tone="blue"><b>{changePreview.impactSummary?.reminderCount || 0} 个</b><p>提醒按新时间重建</p></Card><Card><b>V{changePreview.baseVersion}</b><p>旧版本保留可恢复</p></Card></div>{modeChanged && <><Card tone="amber"><b>旧场景任务退出当前计划</b><p>{removedKinds}</p></Card><Card tone="green"><b>生成新场景任务</b><p>{addedKinds}</p></Card></>}{changePreview.conflicts?.length > 0 && <Card tone="red"><b>时间冲突必须人工确认</b>{changePreview.conflicts.map((item: Item) => <p key={item.id}>{item.severity === "direct" ? "面试时间重叠" : "到场/入会缓冲重叠"}：{item.company} · {item.role}<br />{fmt(item.starts_at, item.timezone)}</p>)}<label className="confirm-check"><input type="checkbox" checked={conflictsAcknowledged} onChange={(event) => setConflictsAcknowledged(event.target.checked)} />我已核对冲突，仍要应用这次变更</label></Card>}<SectionTitle>请确认新的准备任务</SectionTitle>{changePreview.tasks.map((task: Item) => <Task key={`${task.lineage_key}-${task.due_at}`} task={task} timezone={change.timezone} />)}<SectionTitle>请确认新的提醒时间</SectionTitle>{changePreview.reminders.length ? changePreview.reminders.map((item: Item) => <Card key={item.channel} tone="blue"><b>{item.channel === "in_app" ? "应用内提醒" : item.channel === "browser" ? "网页通知" : "ICS 日历事件"}</b><p>{fmt(item.scheduled_at, change.timezone)} · {timeZoneLabel(change.timezone)}</p></Card>) : <Card tone="amber"><b>当前没有已启用提醒</b><p>应用变更后可在提醒设置中重新启用。</p></Card>}<Button onClick={async () => { try { await act("applyChange", { interviewId: active.id, previewId: changePreview.previewId, conflictsAcknowledged }); setChangePreview(null); setHistory(["interviews"]); setView("detail"); notify(`已创建并启用信息与计划版本 V${changePreview.version}`); } catch {} }} disabled={busy || (changePreview.conflicts?.length > 0 && !conflictsAcknowledged)} disabledReason="请先确认时间冲突">{changePreview.conflicts?.length > 0 && !conflictsAcknowledged ? "确认冲突后才能应用" : "确认以上任务与提醒并应用"}</Button></>}
 
-    {view === "reflection" && active && <><Header title="面试复盘" back={back} /><h2>刚才聊了什么？</h2><textarea className="large-input" rows={7} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="记录问题、回答、感受和后续行动…" /><Button kind="secondary" onClick={startVoice}>{recording ? "■ 停止语音记录" : "🎙 开始语音转文字"}</Button>{reflection && <><SectionTitle>请确认整理结果</SectionTitle><Card tone="violet"><b>总结</b><p>{reflection.summary}</p></Card><Card tone="violet"><b>后续行动</b><p>{reflection.actions}</p></Card></>}{!reflection && !notes.trim() && <ActionHint>先输入复盘内容，或使用语音转文字，再进行 AI 整理。</ActionHint>}<div className="bottom-actions">{!reflection ? <Button onClick={async () => { try { await act("saveReflection", { interviewId: active.id, notes }); await load(); notify("复盘已整理，请确认结果"); } catch {} }} disabled={!notes.trim() || busy} disabledReason={!notes.trim() ? "请先输入复盘内容" : "正在整理复盘"}>{busy ? "正在整理…" : "整理并保存复盘"}</Button> : <Button onClick={() => go("memory")}>确认结果，继续</Button>}<Button kind="ghost" onClick={() => go("memory")}>暂时跳过复盘</Button></div></>}
+    {view === "reflection" && active && <><Header title={`${active.round_name || "本轮"} · 面试复盘`} back={back} /><Card tone="amber"><b>录音与隐私</b><p>建议只录制面试结束后的个人口述复盘。如录到面试官或其他人的声音，请先获得对方许可。</p></Card><div className="recording-panel"><div className="recording-status"><span className={recording ? "recording-dot active" : "recording-dot"} /><div><b>{recording ? recordingPaused ? "录音已暂停" : "正在录音" : audioSourceId ? "录音已保存" : "口述本轮面试经过"}</b><small>{Math.floor(recordingSeconds / 60).toString().padStart(2, "0")}:{(recordingSeconds % 60).toString().padStart(2, "0")} · 最长 5 分钟</small></div></div>{recording ? <div className="split-actions"><Button kind="secondary" onClick={toggleRecordingPause}>{recordingPaused ? "继续录音" : "暂停"}</Button><Button onClick={stopRecording}>停止并保存</Button></div> : <Button onClick={startRecording} disabled={busy}>开始录音</Button>}<label className="audio-upload"><input type="file" accept="audio/webm,audio/ogg,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav,audio/aac,.mp3,.m4a,.wav,.webm,.ogg" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadReflectionAudio(file); event.currentTarget.value = ""; }} /><span>或上传已有录音</span></label></div>{audioSourceId && <Card tone="blue"><b>{audioName || "本轮复盘录音"}</b><p>录音与本轮绑定；切换到下一轮后仍可回来播放、转写或删除。</p>{audioUrl ? <audio className="reflection-audio" controls src={audioUrl} /> : <Button kind="secondary" onClick={loadAudioPreview}>加载并播放录音</Button>}<div className="split-actions"><Button onClick={transcribeReflectionRecording} disabled={busy}>{busy ? "正在转写…" : "AI 转写到文字"}</Button><Button kind="danger" onClick={removeReflectionAudio}>删除录音</Button></div></Card>}<h2>刚才聊了什么？</h2><textarea className="large-input" rows={8} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="可输入文字，也可先录音或上传录音，再让 AI 转写。请核对问题、回答、感受与后续行动…" />{reflection && <><SectionTitle>请确认整理结果</SectionTitle><Card tone="violet"><b>总结</b><p>{reflection.summary}</p></Card><Card tone="violet"><b>后续行动</b><p>{reflection.actions}</p></Card></>}{!reflection && !notes.trim() && <ActionHint>先输入复盘内容，或录音并转写，再进行 AI 整理。</ActionHint>}<div className="bottom-actions">{!reflection ? <Button onClick={async () => { try { await act("saveReflection", { interviewId: active.id, notes }); await load(); notify("复盘已整理，请确认结果"); } catch {} }} disabled={!notes.trim() || busy} disabledReason={!notes.trim() ? "请先输入或转写复盘内容" : "正在整理复盘"}>{busy ? "正在整理…" : "整理并保存复盘"}</Button> : <><Button onClick={createNextRound}>推进到下一轮面试</Button><Button kind="secondary" onClick={() => go("memory")}>本轮结束，保存偏好并归档</Button></>}<Button kind="ghost" onClick={() => go("memory")}>暂时跳过复盘</Button></div></>}
 
     {view === "memory" && active && <><Header title="保存偏好记忆" back={back} /><p className="muted">只有勾选的偏好会进入后续计划；完整通知、联系人和面试评价不会保存为长期记忆。</p><Card tone={memoryChoices.reminder_offset ? "green" : "default"} onClick={() => setMemoryChoices((items) => ({ ...items, reminder_offset: !items.reminder_offset }))}><div className="row"><div><b>默认提前 {reminderOffset} 分钟提醒</b><p>来源：本次提醒设置</p></div><Pill tone={memoryChoices.reminder_offset ? "green" : "gray"}>{memoryChoices.reminder_offset ? "已选择" : "不保存"}</Pill></div></Card>{active.mode === "offline" && <Card tone={memoryChoices.route_buffer ? "green" : "default"} onClick={() => setMemoryChoices((items) => ({ ...items, route_buffer: !items.route_buffer }))}><div className="row"><div><b>线下面试预留 30 分钟到达缓冲</b><p>来源：本次面试计划</p></div><Pill tone={memoryChoices.route_buffer ? "green" : "gray"}>{memoryChoices.route_buffer ? "已选择" : "不保存"}</Pill></div></Card>}<div className="bottom-actions"><Button onClick={async () => { const items = [{ type: "reminder_offset", value: String(reminderOffset), enabled: memoryChoices.reminder_offset }, ...(active.mode === "offline" ? [{ type: "route_buffer", value: "30", enabled: memoryChoices.route_buffer }] : [])].filter((item) => item.enabled); const shouldArchive = active.status === "completed"; try { if (items.length) await act("saveMemories", { interviewId: active.id, items }); if (shouldArchive) await act("archiveInterview", { interviewId: active.id }); setView("interviews"); notify(shouldArchive ? (items.length ? "偏好已保存，面试已归档" : "未保存偏好，面试已归档") : (items.length ? "偏好已保存" : "未保存偏好")); } catch {} }}>确认并完成</Button><Button kind="ghost" onClick={async () => { const shouldArchive = active.status === "completed"; try { if (shouldArchive) await act("archiveInterview", { interviewId: active.id }); setView("interviews"); notify(shouldArchive ? "未保存长期偏好，面试已归档" : "未保存长期偏好"); } catch {} }}>全部不保存</Button></div></>}
 
