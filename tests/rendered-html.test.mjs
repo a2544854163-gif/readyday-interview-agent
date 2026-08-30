@@ -492,8 +492,9 @@ test("supports online details and reversible multi-round interview processes",as
     readFile(new URL("../drizzle/0008_noisy_kang.sql",import.meta.url),"utf8"),
   ]);
   assert.match(client,/round-timeline/); assert.match(client,/可回溯/); assert.match(client,/推进到下一轮面试/);
-  assert.match(client,/会议平台（可选）/); assert.match(client,/会议号 \/ 入会码 \/ 密码/); assert.match(client,/提前 10 分钟入会/);
+  assert.match(client,/会议平台（可选）/); assert.match(client,/会议号或会议链接/); assert.match(client,/填写一个即可/); assert.match(client,/提前 10 分钟入会/);
   assert.match(api,/action === "createNextRound"/); assert.match(api,/previous_round_reflection/);
+  assert.match(api,/meeting_url.*meeting_code.*meeting_access/); assert.doesNotMatch(api,/!safeMeetingURL\(item\.meeting_url\).*missing\.push\("meeting_url"\)/);
   for(const field of ["process_id","round_index","round_name","meeting_platform","meeting_code"]){ assert.match(server,new RegExp(field)); assert.match(schema,new RegExp(field.replace(/_([a-z])/g,(_,c)=>c.toUpperCase()))); assert.match(migration,new RegExp(field)); }
   assert.match(migration,/UPDATE `interviews` SET `process_id`=`id`/);
 });
